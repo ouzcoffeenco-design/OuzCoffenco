@@ -97,6 +97,12 @@ export interface ConnectionStatus {
   error?: string;
 }
 
+export interface AuthSessionStatus {
+  authenticated: boolean;
+  adminConfigured: boolean;
+  username?: string;
+}
+
 export interface WorkspaceData {
   status: ConnectionStatus;
   settings: FinancialYearSettings;

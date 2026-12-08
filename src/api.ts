@@ -1,4 +1,5 @@
 import type {
+  AuthSessionStatus,
   BusinessLine,
   Enrollment,
   FinancialYearSettings,
@@ -9,20 +10,49 @@ import type {
   WorkspaceData,
 } from './types.ts';
 
+export class UnauthorizedError extends Error {
+  constructor(message = 'Session expired. Please log in again.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
 async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
     ...options,
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
       ...(options.headers || {}),
     },
   });
 
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    throw new UnauthorizedError(body.error || 'Authentication required. Please log in.');
+  }
   if (!res.ok) {
     throw new Error(body.error || `Request failed (${res.status})`);
   }
   return body as T;
+}
+
+export function fetchAuthSession(): Promise<AuthSessionStatus> {
+  return requestJson<AuthSessionStatus>('/api/auth/session');
+}
+
+export function loginAdminApi(username: string, password: string): Promise<AuthSessionStatus> {
+  return requestJson<AuthSessionStatus>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export function logoutAdminApi(): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>('/api/auth/logout', {
+    method: 'POST',
+  });
 }
 
 export function fetchWorkspace(): Promise<WorkspaceData> {

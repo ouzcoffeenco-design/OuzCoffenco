@@ -1,5 +1,20 @@
 import express from 'express';
 import {
+  clearFailedLogins,
+  clearSessionCookie,
+  createSessionToken,
+  getAdminCredentials,
+  getClientIp,
+  isRateLimited,
+  parseCookies,
+  recordFailedLogin,
+  requireAdminAuth,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
+  verifyAdminCredentials,
+  verifySessionToken,
+} from './auth.ts';
+import {
   adjustInventoryStock,
   createEnrollment,
   createInventoryItem,
@@ -33,7 +48,69 @@ export function createApiApp(): express.Express {
 
   app.use(express.json({ limit: '1mb' }));
 
-  app.get('/api/status', async (_req, res) => {
+  // Public auth endpoints
+  app.get('/api/auth/session', (req, res) => {
+    const creds = getAdminCredentials();
+    const cookies = parseCookies(req.headers.cookie);
+    const session = verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      authenticated: Boolean(session),
+      adminConfigured: creds.configured,
+      username: session ? session.u : undefined,
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const creds = getAdminCredentials();
+    if (!creds.configured) {
+      res.status(503).json({
+        error:
+          'Admin login is not configured. Set ADMIN_USERNAME and ADMIN_PASSWORD in your environment secrets.',
+      });
+      return;
+    }
+
+    const ip = getClientIp(req);
+    if (isRateLimited(ip)) {
+      res.status(429).json({
+        error: 'Too many failed login attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!username.trim() || !password) {
+      res.status(400).json({ error: 'Please enter both username and password.' });
+      return;
+    }
+
+    if (!verifyAdminCredentials(username, password)) {
+      recordFailedLogin(ip);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    clearFailedLogins(ip);
+    const token = createSessionToken(creds.username);
+    setSessionCookie(req, res, token);
+    res.json({
+      authenticated: true,
+      adminConfigured: true,
+      username: creds.username,
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // All data and operational routes require single-admin authentication
+  app.get('/api/status', requireAdminAuth, async (_req, res) => {
     try {
       const status = await getConnectionStatus();
       res.json(status);
@@ -42,7 +119,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/sheets/init', async (_req, res) => {
+  app.post('/api/sheets/init', requireAdminAuth, async (_req, res) => {
     try {
       await ensureSheetStructure(true);
       const data = await getWorkspaceData();
@@ -52,7 +129,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.get('/api/workspace', async (_req, res) => {
+  app.get('/api/workspace', requireAdminAuth, async (_req, res) => {
     try {
       const data = await getWorkspaceData();
       res.json(data);
@@ -61,7 +138,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.put('/api/settings', async (req, res) => {
+  app.put('/api/settings', requireAdminAuth, async (req, res) => {
     try {
       const updated = await updateSettings(req.body);
       res.json(updated);
@@ -70,7 +147,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/inventory', async (req, res) => {
+  app.post('/api/inventory', requireAdminAuth, async (req, res) => {
     try {
       const created = await createInventoryItem(req.body);
       res.status(201).json(created);
@@ -79,7 +156,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.put('/api/inventory/:id', async (req, res) => {
+  app.put('/api/inventory/:id', requireAdminAuth, async (req, res) => {
     try {
       const updated = await updateInventoryItem(req.params.id, req.body);
       res.json(updated);
@@ -88,7 +165,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/inventory/:id/adjust', async (req, res) => {
+  app.post('/api/inventory/:id/adjust', requireAdminAuth, async (req, res) => {
     try {
       const updated = await adjustInventoryStock(req.params.id, req.body);
       res.json(updated);
@@ -97,7 +174,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.delete('/api/inventory/:id', async (req, res) => {
+  app.delete('/api/inventory/:id', requireAdminAuth, async (req, res) => {
     try {
       await deleteInventoryItem(req.params.id);
       res.json({ ok: true });
@@ -106,7 +183,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/transactions', async (req, res) => {
+  app.post('/api/transactions', requireAdminAuth, async (req, res) => {
     try {
       const created = await createTransaction(req.body);
       res.status(201).json(created);
@@ -115,7 +192,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.delete('/api/transactions/:id', async (req, res) => {
+  app.delete('/api/transactions/:id', requireAdminAuth, async (req, res) => {
     try {
       await deleteTransaction(req.params.id);
       res.json({ ok: true });
@@ -124,7 +201,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/enrollments', async (req, res) => {
+  app.post('/api/enrollments', requireAdminAuth, async (req, res) => {
     try {
       const created = await createEnrollment(req.body);
       res.status(201).json(created);
@@ -133,7 +210,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/enrollments/:id/payment', async (req, res) => {
+  app.post('/api/enrollments/:id/payment', requireAdminAuth, async (req, res) => {
     try {
       const updated = await recordEnrollmentPayment(req.params.id, req.body);
       res.json(updated);

@@ -4,19 +4,26 @@ import {
   CalendarCog,
   Coffee,
   LayoutDashboard,
+  LogOut,
   Menu,
   Package,
   Receipt,
   RefreshCw,
   X,
 } from 'lucide-react';
-import { fetchWorkspace } from './api.ts';
+import {
+  fetchAuthSession,
+  fetchWorkspace,
+  logoutAdminApi,
+  UnauthorizedError,
+} from './api.ts';
 import { DashboardView, type NavTab, type SalesQuickMode } from './components/DashboardView.tsx';
 import { FinancialYearSetupView } from './components/FinancialYearSetupView.tsx';
 import { InventoryView } from './components/InventoryView.tsx';
+import { LoginView } from './components/LoginView.tsx';
 import { ReportsView } from './components/ReportsView.tsx';
 import { SalesExpensesView } from './components/SalesExpensesView.tsx';
-import type { WorkspaceData } from './types.ts';
+import type { AuthSessionStatus, WorkspaceData } from './types.ts';
 import { DEFAULT_SETTINGS } from './types.ts';
 
 const EMPTY_WORKSPACE: WorkspaceData = {
@@ -37,23 +44,35 @@ const EMPTY_WORKSPACE: WorkspaceData = {
 };
 
 export default function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authSession, setAuthSession] = useState<AuthSessionStatus>({
+    authenticated: false,
+    adminConfigured: true,
+  });
+
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [salesQuickMode, setSalesQuickMode] = useState<SalesQuickMode>('sale');
   const [restockItemId, setRestockItemId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [data, setData] = useState<WorkspaceData>(EMPTY_WORKSPACE);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadWorkspace = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
+    else setLoading(true);
     setLoadError(null);
     try {
       const workspace = await fetchWorkspace();
       setData(workspace);
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthSession((prev) => ({ ...prev, authenticated: false }));
+        setData(EMPTY_WORKSPACE);
+        return;
+      }
       setLoadError(err instanceof Error ? err.message : 'Unable to load workspace data.');
     } finally {
       setLoading(false);
@@ -62,8 +81,45 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadWorkspace(false);
+    let active = true;
+    (async () => {
+      try {
+        const session = await fetchAuthSession();
+        if (!active) return;
+        setAuthSession(session);
+        if (session.authenticated) {
+          await loadWorkspace(false);
+        }
+      } catch {
+        if (active) {
+          setAuthSession({ authenticated: false, adminConfigured: true });
+        }
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [loadWorkspace]);
+
+  async function handleLoginSuccess(session: AuthSessionStatus) {
+    setAuthSession(session);
+    setActiveTab('dashboard');
+    await loadWorkspace(false);
+  }
+
+  async function handleLogout() {
+    try {
+      await logoutAdminApi();
+    } catch {
+      // ignore network error on logout; clear client state anyway
+    }
+    setAuthSession((prev) => ({ ...prev, authenticated: false, username: undefined }));
+    setData(EMPTY_WORKSPACE);
+    setLoadError(null);
+    setMobileMenuOpen(false);
+  }
 
   function handleQuickAction(mode: SalesQuickMode) {
     setSalesQuickMode(mode);
@@ -75,6 +131,23 @@ export default function App() {
     setRestockItemId(itemId);
     setActiveTab('inventory');
     setMobileMenuOpen(false);
+  }
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#FAF9F7] flex items-center justify-center p-4">
+        <div className="text-sm text-stone-500">Checking session...</div>
+      </div>
+    );
+  }
+
+  if (!authSession.authenticated) {
+    return (
+      <LoginView
+        adminConfigured={authSession.adminConfigured}
+        onLoginSuccess={handleLoginSuccess}
+      />
+    );
   }
 
   const navItems: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
@@ -127,17 +200,25 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-stone-200 text-xs text-stone-500 space-y-1">
-          <div className="font-medium text-stone-700 truncate">
-            {data.status.connected
-              ? data.status.sheetTitle || 'Google Sheet Connected'
-              : 'Google Sheet Disconnected'}
+        <div className="p-4 border-t border-stone-200 space-y-3">
+          <div className="text-xs text-stone-500 space-y-0.5">
+            <div className="font-medium text-stone-700 truncate">
+              {data.status.connected
+                ? data.status.sheetTitle || 'Google Sheet Connected'
+                : 'Google Sheet Disconnected'}
+            </div>
+            <div className="truncate">
+              {authSession.username ? `Admin: ${authSession.username}` : 'Admin session active'}
+            </div>
           </div>
-          <div className="truncate">
-            {data.status.connected
-              ? 'Real-time sync via Google Sheets API'
-              : 'Configure secrets in Financial Year Setup'}
-          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Logout</span>
+          </button>
         </div>
       </aside>
 
@@ -184,6 +265,14 @@ export default function App() {
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-red-700 hover:bg-red-50 rounded-md"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Logout</span>
+          </button>
         </div>
       )}
 
@@ -196,7 +285,7 @@ export default function App() {
             <span className="font-medium text-stone-900">{activeNavLabel}</span>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
             <span className="text-xs text-stone-500 font-mono">
               {data.settings.fy_label} · {data.settings.currency}
             </span>
@@ -208,6 +297,14 @@ export default function App() {
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               <span>{refreshing ? 'Syncing...' : 'Sync Sheet'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Logout</span>
             </button>
           </div>
         </div>
