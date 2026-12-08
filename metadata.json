@@ -1,0 +1,6 @@
+{
+  "name": "Oujet Coffee & Co. — Accounting & Inventory",
+  "description": "Lightweight accounting, inventory, and Barista Institute fee tracker backed by Google Sheets with per-financial-year file support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
