@@ -109,7 +109,9 @@ function normalizePrivateKey(raw: string): string {
   return raw
     .trim()
     .replace(/^["']|["']$/g, '')
-    .replace(/\\n/g, '\n');
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n');
 }
 
 function getEnvConfig(): EnvConfig {
