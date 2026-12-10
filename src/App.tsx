@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
+  Calculator,
   CalendarCog,
   Coffee,
+  CreditCard,
   LayoutDashboard,
   LogOut,
   Menu,
   Package,
   Receipt,
   RefreshCw,
+  ShoppingBag,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -17,11 +22,16 @@ import {
   logoutAdminApi,
   UnauthorizedError,
 } from './api.ts';
+import { CherryCostingView } from './components/CherryCostingView.tsx';
+import { CourseFeesView } from './components/CourseFeesView.tsx';
+import { CreditDuesView } from './components/CreditDuesView.tsx';
 import { DashboardView, type NavTab, type SalesQuickMode } from './components/DashboardView.tsx';
 import { FinancialYearSetupView } from './components/FinancialYearSetupView.tsx';
 import { InventoryView } from './components/InventoryView.tsx';
 import { LoginView } from './components/LoginView.tsx';
+import { PurchasesView } from './components/PurchasesView.tsx';
 import { ReportsView } from './components/ReportsView.tsx';
+import { SalaryManagementView } from './components/SalaryManagementView.tsx';
 import { SalesExpensesView } from './components/SalesExpensesView.tsx';
 import type { AuthSessionStatus, WorkspaceData } from './types.ts';
 import { DEFAULT_SETTINGS } from './types.ts';
@@ -41,6 +51,11 @@ const EMPTY_WORKSPACE: WorkspaceData = {
   transactions: [],
   enrollments: [],
   stockMovements: [],
+  staffList: [],
+  salaryRecords: [],
+  purchases: [],
+  creditPayments: [],
+  cherryBatches: [],
 };
 
 export default function App() {
@@ -153,7 +168,12 @@ export default function App() {
   const navItems: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'sales', label: 'Sales & Expenses', icon: Receipt },
+    { id: 'credit-dues', label: 'Credit / Dues', icon: CreditCard },
+    { id: 'course-fees', label: 'Course Fees', icon: BookOpen },
+    { id: 'purchases', label: 'Purchases', icon: ShoppingBag },
     { id: 'inventory', label: 'Inventory', icon: Package },
+    { id: 'cherry-costing', label: 'Cherry & Batch Costing', icon: Calculator },
+    { id: 'salary', label: 'Salary Management', icon: Users },
     { id: 'reports', label: 'Reports', icon: BarChart3 },
     { id: 'fy-setup', label: 'Financial Year Setup', icon: CalendarCog },
   ];
@@ -334,11 +354,46 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'credit-dues' && (
+            <CreditDuesView
+              data={data}
+              onRefresh={() => loadWorkspace(false)}
+            />
+          )}
+
+          {activeTab === 'course-fees' && (
+            <CourseFeesView
+              data={data}
+              onRefresh={() => loadWorkspace(false)}
+            />
+          )}
+
+          {activeTab === 'purchases' && (
+            <PurchasesView
+              data={data}
+              onRefresh={() => loadWorkspace(false)}
+            />
+          )}
+
           {activeTab === 'inventory' && (
             <InventoryView
               data={data}
               initialAdjustItemId={restockItemId}
               onClearInitialAdjust={() => setRestockItemId(null)}
+              onRefresh={() => loadWorkspace(false)}
+            />
+          )}
+
+          {activeTab === 'cherry-costing' && (
+            <CherryCostingView
+              data={data}
+              onRefresh={() => loadWorkspace(false)}
+            />
+          )}
+
+          {activeTab === 'salary' && (
+            <SalaryManagementView
+              data={data}
               onRefresh={() => loadWorkspace(false)}
             />
           )}

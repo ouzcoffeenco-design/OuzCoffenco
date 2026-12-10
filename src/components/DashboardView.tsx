@@ -11,6 +11,10 @@ import {
 } from 'lucide-react';
 import type { WorkspaceData } from '../types.ts';
 import {
+  buildLaterPaymentsMap,
+  computePeriodTotals,
+} from '../utils/accounting.ts';
+import {
   daysUntil,
   formatCurrency,
   formatDateShort,
@@ -19,8 +23,18 @@ import {
   isWithinDateRange,
 } from '../utils/format.ts';
 
-export type NavTab = 'dashboard' | 'sales' | 'inventory' | 'reports' | 'fy-setup';
-export type SalesQuickMode = 'sale' | 'enrollment' | 'expense';
+export type NavTab =
+  | 'dashboard'
+  | 'sales'
+  | 'credit-dues'
+  | 'course-fees'
+  | 'purchases'
+  | 'inventory'
+  | 'cherry-costing'
+  | 'salary'
+  | 'reports'
+  | 'fy-setup';
+export type SalesQuickMode = 'sale' | 'expense';
 
 interface DashboardViewProps {
   data: WorkspaceData;
@@ -37,7 +51,7 @@ export function DashboardView({
   onQuickAction,
   onQuickRestock,
 }: DashboardViewProps) {
-  const { settings, inventory, transactions, enrollments, status } = data;
+  const { settings, inventory, transactions, enrollments, creditPayments, status } = data;
   const currency = settings.currency || 'NPR';
 
   const fyTransactions = transactions.filter((t) =>
@@ -45,23 +59,35 @@ export function DashboardView({
   );
 
   const currentMonth = getTodayIso().slice(0, 7);
-  const monthTransactions = fyTransactions.filter((t) => t.date.startsWith(currentMonth));
+  const laterPaymentsByTx = buildLaterPaymentsMap(creditPayments);
 
-  const fyIncome = fyTransactions
-    .filter((t) => t.type === 'Income')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const fyExpenses = fyTransactions
-    .filter((t) => t.type === 'Expense')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const fyNet = fyIncome - fyExpenses;
+  const monthTotals = computePeriodTotals(
+    transactions,
+    creditPayments,
+    laterPaymentsByTx,
+    settings.fy_start_date,
+    settings.fy_end_date,
+    currentMonth
+  );
+  const fyTotals = computePeriodTotals(
+    transactions,
+    creditPayments,
+    laterPaymentsByTx,
+    settings.fy_start_date,
+    settings.fy_end_date
+  );
 
-  const monthIncome = monthTransactions
-    .filter((t) => t.type === 'Income')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const monthExpenses = monthTransactions
-    .filter((t) => t.type === 'Expense')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const monthNet = monthIncome - monthExpenses;
+  // Total open retail credit receivable across all Coffee Beans & Gadgets & Machines sales
+  const totalCreditDue = Number(
+    transactions
+      .filter(
+        (t) =>
+          t.type === 'Income' &&
+          (t.business_line === 'Coffee Beans' || t.business_line === 'Gadgets & Machines')
+      )
+      .reduce((sum, t) => sum + Math.max(0, t.due_amount ?? 0), 0)
+      .toFixed(2)
+  );
 
   const pendingFees = enrollments.reduce((sum, e) => sum + e.balance_due, 0);
   const lowStockItems = inventory.filter((item) => item.current_stock <= item.low_stock_alert);
@@ -144,11 +170,11 @@ export function DashboardView({
           </button>
           <button
             type="button"
-            onClick={() => onQuickAction('enrollment')}
+            onClick={() => onNavigate('course-fees')}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-white text-stone-800 border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0"
           >
             <BookOpen className="w-4 h-4" />
-            <span>Student Fee</span>
+            <span>Course Fees</span>
           </button>
           <button
             type="button"
@@ -158,6 +184,14 @@ export function DashboardView({
             <ArrowDownRight className="w-4 h-4" />
             <span>Record Expense</span>
           </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('purchases')}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-white text-stone-800 border border-stone-300 rounded-md hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Package className="w-4 h-4" />
+            <span>Record Purchase</span>
+          </button>
         </div>
       </div>
 
@@ -165,55 +199,68 @@ export function DashboardView({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
         <div className="p-5">
           <div className="text-xs font-medium text-stone-500">
-            {formatMonthLabel(currentMonth)} Income
+            {formatMonthLabel(currentMonth)} Received
           </div>
           <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {formatCurrency(monthIncome, currency)}
+            {formatCurrency(monthTotals.received, currency)}
           </div>
           <div className="mt-1.5 text-xs text-stone-500 tabular-nums">
-            Expenses: <span className="font-mono">{formatCurrency(monthExpenses, currency)}</span>
+            Billed: <span className="font-mono">{formatCurrency(monthTotals.billed, currency)}</span> · Exp:{' '}
+            <span className="font-mono">{formatCurrency(monthTotals.expenses, currency)}</span>
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-stone-500">
-            {formatMonthLabel(currentMonth)} Net
+            {settings.fy_label} Total Received
           </div>
-          <div
-            className={`mt-2 text-2xl font-semibold font-mono tabular-nums ${
-              monthNet >= 0 ? 'text-emerald-700' : 'text-red-700'
-            }`}
-          >
-            {monthNet >= 0 ? '+' : ''}
-            {formatCurrency(monthNet, currency)}
-          </div>
-          <div className="mt-1.5 text-xs text-stone-500 tabular-nums">
-            {monthTransactions.length} entries this month
-          </div>
-        </div>
-
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">{settings.fy_label} Total Income</div>
           <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {formatCurrency(fyIncome, currency)}
+            {formatCurrency(fyTotals.received, currency)}
           </div>
           <div className="mt-1.5 text-xs text-stone-500 tabular-nums">
-            FY Expenses: <span className="font-mono">{formatCurrency(fyExpenses, currency)}</span>
+            Total Sales / Billed:{' '}
+            <span className="font-mono">{formatCurrency(fyTotals.billed, currency)}</span>
           </div>
         </div>
 
         <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">{settings.fy_label} Net Profit</div>
+          <div className="text-xs font-medium text-stone-500">
+            {settings.fy_label} Net (Collected)
+          </div>
           <div
             className={`mt-2 text-2xl font-semibold font-mono tabular-nums ${
-              fyNet >= 0 ? 'text-emerald-700' : 'text-red-700'
+              fyTotals.netCollected >= 0 ? 'text-emerald-700' : 'text-red-700'
             }`}
           >
-            {fyNet >= 0 ? '+' : ''}
-            {formatCurrency(fyNet, currency)}
+            {fyTotals.netCollected >= 0 ? '+' : ''}
+            {formatCurrency(fyTotals.netCollected, currency)}
           </div>
           <div className="mt-1.5 text-xs text-stone-500 tabular-nums">
-            Pending student fees: <span className="font-mono">{formatCurrency(pendingFees, currency)}</span>
+            FY Expenses: <span className="font-mono">{formatCurrency(fyTotals.expenses, currency)}</span>
+          </div>
+        </div>
+
+        <div className="p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-stone-500">Credit Receivable (Due)</span>
+            <button
+              type="button"
+              onClick={() => onNavigate('credit-dues')}
+              className="text-xs font-medium text-stone-700 hover:text-stone-900 underline underline-offset-4 whitespace-nowrap"
+            >
+              View Dues
+            </button>
+          </div>
+          <div
+            className={`mt-2 text-2xl font-semibold font-mono tabular-nums ${
+              totalCreditDue > 0 ? 'text-amber-700' : 'text-emerald-700'
+            }`}
+          >
+            {formatCurrency(totalCreditDue, currency)}
+          </div>
+          <div className="mt-1.5 text-xs text-stone-500 tabular-nums">
+            Beans &amp; Gadgets credit due
+            {pendingFees > 0 ? ` · Fees due: ${formatCurrency(pendingFees, currency)}` : ''}
           </div>
         </div>
       </div>
@@ -237,13 +284,15 @@ export function DashboardView({
           <div className="divide-y divide-stone-100">
             {businessLines.map((line) => {
               const Icon = line.icon;
-              const lineIncome = fyTransactions
-                .filter((t) => t.type === 'Income' && t.business_line === line.name)
-                .reduce((sum, t) => sum + t.amount, 0);
-              const lineExpense = fyTransactions
-                .filter((t) => t.type === 'Expense' && t.business_line === line.name)
-                .reduce((sum, t) => sum + t.amount, 0);
-              const lineNet = lineIncome - lineExpense;
+              const lineTotals = computePeriodTotals(
+                transactions,
+                creditPayments,
+                laterPaymentsByTx,
+                settings.fy_start_date,
+                settings.fy_end_date,
+                undefined,
+                line.name
+              );
               const lineCount = fyTransactions.filter((t) => t.business_line === line.name).length;
 
               return (
@@ -262,15 +311,24 @@ export function DashboardView({
                   <div className="text-right shrink-0">
                     <div
                       className={`text-sm font-semibold font-mono tabular-nums ${
-                        lineNet >= 0 ? 'text-stone-900' : 'text-red-700'
+                        lineTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
                       }`}
                     >
-                      {lineNet >= 0 ? '+' : ''}
-                      {formatCurrency(lineNet, currency)} net
+                      {lineTotals.netCollected >= 0 ? '+' : ''}
+                      {formatCurrency(lineTotals.netCollected, currency)} net received
                     </div>
                     <div className="text-xs text-stone-500 font-mono tabular-nums">
-                      +{formatCurrency(lineIncome, currency)} · -{formatCurrency(lineExpense, currency)}
+                      Rec: {formatCurrency(lineTotals.received, currency)}
+                      {lineTotals.billed !== lineTotals.received
+                        ? ` · Billed: ${formatCurrency(lineTotals.billed, currency)}`
+                        : ''}
+                      {' · '}Exp: {formatCurrency(lineTotals.expenses, currency)}
                     </div>
+                    {lineTotals.remainingDue > 0 && (
+                      <div className="text-xs text-amber-700 font-mono font-medium tabular-nums">
+                        Credit Due: {formatCurrency(lineTotals.remainingDue, currency)}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -404,37 +462,66 @@ export function DashboardView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 text-sm">
-                {recentTransactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-stone-50/70 transition-colors">
-                    <td className="py-3 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
-                      {formatDateShort(tx.date)}
-                    </td>
-                    <td className="py-3 px-4 font-medium text-stone-900">
-                      <div className="flex items-center gap-2">
-                        {tx.type === 'Income' ? (
-                          <ArrowUpRight className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                        ) : (
-                          <ArrowDownRight className="w-3.5 h-3.5 text-red-700 shrink-0" />
+                {recentTransactions.map((tx) => {
+                  const hasDue = tx.type === 'Income' && (tx.due_amount ?? 0) > 0;
+                  const paidAmt = tx.paid_amount ?? tx.amount;
+
+                  return (
+                    <tr key={tx.id} className="hover:bg-stone-50/70 transition-colors">
+                      <td className="py-3 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
+                        {formatDateShort(tx.date)}
+                      </td>
+                      <td className="py-3 px-4 font-medium text-stone-900">
+                        <div className="flex items-center gap-2">
+                          {tx.type === 'Income' ? (
+                            <ArrowUpRight className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          ) : (
+                            <ArrowDownRight className="w-3.5 h-3.5 text-red-700 shrink-0" />
+                          )}
+                          <span>{tx.description}</span>
+                        </div>
+                        {(hasDue || tx.party_name) && (
+                          <div className="text-xs font-normal text-stone-500 pl-5">
+                            {tx.party_name ? `Party: ${tx.party_name}` : ''}
+                            {hasDue
+                              ? `${tx.party_name ? ' · ' : ''}${
+                                  tx.payment_status === 'Due' ? 'Full Credit' : 'Partial Credit'
+                                }`
+                              : ''}
+                          </div>
                         )}
-                        <span>{tx.description}</span>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-xs text-stone-600">
-                      {tx.business_line} · {tx.category}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-stone-500 whitespace-nowrap">
-                      {tx.payment_method}
-                    </td>
-                    <td
-                      className={`py-3 px-5 text-right font-mono font-medium whitespace-nowrap tabular-nums ${
-                        tx.type === 'Income' ? 'text-emerald-700' : 'text-red-700'
-                      }`}
-                    >
-                      {tx.type === 'Income' ? '+' : '-'}
-                      {formatCurrency(tx.amount, currency)}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-stone-600">
+                        {tx.business_line} · {tx.category}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-stone-500 whitespace-nowrap">
+                        {tx.payment_method}
+                      </td>
+                      <td className="py-3 px-5 text-right font-mono whitespace-nowrap tabular-nums">
+                        <div
+                          className={`font-medium ${
+                            tx.type === 'Income'
+                              ? hasDue && paidAmt === 0
+                                ? 'text-stone-900'
+                                : 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {tx.type === 'Income' ? '+' : '-'}
+                          {formatCurrency(tx.amount, currency)}
+                        </div>
+                        {hasDue && (
+                          <div className="text-xs text-stone-500">
+                            Rec: {formatCurrency(paidAmt, currency)} ·{' '}
+                            <span className="text-amber-700 font-medium">
+                              Due: {formatCurrency(tx.due_amount ?? 0, currency)}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

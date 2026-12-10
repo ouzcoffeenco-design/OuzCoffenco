@@ -1,10 +1,19 @@
 import type {
   AuthSessionStatus,
   BusinessLine,
+  CherryBatch,
+  CherryStage,
+  CreditPayment,
+  CreditStatus,
   Enrollment,
   FinancialYearSettings,
   InventoryCategory,
   InventoryItem,
+  PurchaseRecord,
+  SalaryRecord,
+  SalaryRecordType,
+  StaffMember,
+  StaffStatus,
   Transaction,
   TransactionType,
   WorkspaceData,
@@ -130,6 +139,12 @@ export interface CreateTransactionPayload {
   course_name?: string;
   payment_method?: string;
   notes?: string;
+  party_name?: string;
+  party_phone?: string;
+  payment_status?: CreditStatus;
+  paid_amount?: number;
+  due_amount?: number;
+  fy_label?: string;
 }
 
 export function createTransactionApi(payload: CreateTransactionPayload): Promise<Transaction> {
@@ -142,6 +157,32 @@ export function createTransactionApi(payload: CreateTransactionPayload): Promise
 export function deleteTransactionApi(id: string): Promise<{ ok: boolean }> {
   return requestJson<{ ok: boolean }>(`/api/transactions/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+  });
+}
+
+export function recordCreditPaymentApi(
+  transactionId: string,
+  payload: { date: string; amount: number; payment_method?: string; notes?: string }
+): Promise<{ transaction: Transaction; payment: CreditPayment }> {
+  return requestJson<{ transaction: Transaction; payment: CreditPayment }>(
+    `/api/credit/${encodeURIComponent(transactionId)}/payment`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function recordPartyCreditPaymentApi(payload: {
+  party_name: string;
+  date: string;
+  amount: number;
+  payment_method?: string;
+  notes?: string;
+}): Promise<{ payments: CreditPayment[] }> {
+  return requestJson<{ payments: CreditPayment[] }>('/api/credit/party-payment', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 
@@ -168,6 +209,178 @@ export function recordEnrollmentPaymentApi(
   payload: { date: string; amount: number; payment_method?: string; notes?: string }
 ): Promise<Enrollment> {
   return requestJson<Enrollment>(`/api/enrollments/${encodeURIComponent(id)}/payment`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface SaveStaffPayload {
+  staff_name: string;
+  role: string;
+  monthly_base_salary: number;
+  join_date?: string;
+  status?: StaffStatus;
+  notes?: string;
+}
+
+export function createStaffApi(payload: SaveStaffPayload): Promise<StaffMember> {
+  return requestJson<StaffMember>('/api/staff', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateStaffApi(id: string, payload: SaveStaffPayload): Promise<StaffMember> {
+  return requestJson<StaffMember>(`/api/staff/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteStaffApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/staff/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface CreateSalaryRecordPayload {
+  date: string;
+  fy_label: string;
+  month: string;
+  staff_id: string;
+  record_type: SalaryRecordType;
+  working_days?: number;
+  absent_days?: number;
+  leave_deduction?: number;
+  overtime_hours?: number;
+  overtime_bonus?: number;
+  advance_taken?: number;
+  net_paid: number;
+  business_line?: BusinessLine;
+  payment_method?: string;
+  notes?: string;
+}
+
+export function createSalaryRecordApi(payload: CreateSalaryRecordPayload): Promise<SalaryRecord> {
+  return requestJson<SalaryRecord>('/api/salary', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteSalaryRecordApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/salary/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface SavePurchasePayload {
+  date: string;
+  fy_label?: string;
+  supplier_name?: string;
+  item_id?: string;
+  item_name?: string;
+  category?: InventoryCategory;
+  unit_size?: string;
+  selling_price?: number;
+  low_stock_alert?: number;
+  quantity: number;
+  unit_cost: number;
+  total_amount?: number;
+  expiry_date?: string;
+  payment_method?: string;
+  notes?: string;
+}
+
+export function createPurchaseApi(payload: SavePurchasePayload): Promise<PurchaseRecord> {
+  return requestJson<PurchaseRecord>('/api/purchases', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePurchaseApi(
+  id: string,
+  payload: SavePurchasePayload
+): Promise<PurchaseRecord> {
+  return requestJson<PurchaseRecord>(`/api/purchases/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePurchaseApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/purchases/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface SaveCherryBatchPayload {
+  date: string;
+  fy_label?: string;
+  batch_name: string;
+  supplier_name?: string;
+  process_method?: string;
+  stage?: CherryStage;
+  cherry_weight_kg: number;
+  green_output_kg?: number;
+  roasted_weight_sent_kg?: number;
+  roasted_output_kg?: number;
+  cherry_cost?: number;
+  processing_cost?: number;
+  drying_hulling_cost?: number;
+  roasting_rate_per_kg?: number;
+  roasting_fee?: number;
+  packaging_cost?: number;
+  bag_weight_g?: number;
+  target_selling_price?: number;
+  payment_method?: string;
+  notes?: string;
+  sync_expense?: boolean;
+  include_cherry_cost?: boolean;
+  purchase_id?: string;
+}
+
+export interface PushCogsToInventoryPayload {
+  inventory_item_id?: string;
+  item_name?: string;
+  unit_size?: string;
+  purchase_price: number;
+  selling_price?: number;
+  add_stock_units?: number;
+  low_stock_alert?: number;
+  roast_batch?: string;
+  roast_date?: string;
+  notes?: string;
+  purchase_id?: string;
+  cherry_weight_used_kg?: number;
+}
+
+export function createCherryBatchApi(payload: SaveCherryBatchPayload): Promise<CherryBatch> {
+  return requestJson<CherryBatch>('/api/cherry-batches', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateCherryBatchApi(
+  id: string,
+  payload: SaveCherryBatchPayload
+): Promise<CherryBatch> {
+  return requestJson<CherryBatch>(`/api/cherry-batches/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteCherryBatchApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/cherry-batches/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function pushCogsToInventoryApi(payload: PushCogsToInventoryPayload): Promise<InventoryItem> {
+  return requestJson<InventoryItem>('/api/cherry-batches/push-inventory', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

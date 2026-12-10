@@ -35,6 +35,8 @@ interface InventoryViewProps {
 
 const CATEGORIES: InventoryCategory[] = [
   'Coffee Beans',
+  'Red Cherry',
+  'Green Beans',
   'Gadgets & Machines',
   'Institute Supplies',
 ];
@@ -381,7 +383,7 @@ export function InventoryView({
         <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
           <div className="p-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center p-1 bg-stone-100 rounded-md">
+              <div className="inline-flex flex-wrap items-center p-1 bg-stone-100 rounded-md gap-0.5">
                 {(['All', ...CATEGORIES] as const).map((cat) => (
                   <button
                     key={cat}
@@ -686,7 +688,13 @@ export function InventoryView({
                       const next = e.target.value as InventoryCategory;
                       setItemCategory(next);
                       if (!editingItem) {
-                        setUnitSize(next === 'Coffee Beans' ? '250g bag' : '1 unit');
+                        setUnitSize(
+                          next === 'Red Cherry' || next === 'Green Beans'
+                            ? '1 kg'
+                            : next === 'Coffee Beans'
+                            ? '250g bag'
+                            : '1 unit'
+                        );
                       }
                     }}
                     className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"

@@ -2,6 +2,10 @@ import { useMemo, useState } from 'react';
 import { Download, FileSpreadsheet, Printer } from 'lucide-react';
 import type { WorkspaceData } from '../types.ts';
 import {
+  buildLaterPaymentsMap,
+  computePeriodTotals,
+} from '../utils/accounting.ts';
+import {
   downloadCsv,
   formatCurrency,
   formatDateShort,
@@ -16,7 +20,7 @@ interface ReportsViewProps {
 }
 
 export function ReportsView({ data }: ReportsViewProps) {
-  const { settings, transactions, inventory, enrollments } = data;
+  const { settings, transactions, inventory, enrollments, creditPayments } = data;
   const currency = settings.currency || 'NPR';
 
   const [reportTab, setReportTab] = useState<'monthly' | 'annual'>('monthly');
@@ -44,19 +48,29 @@ export function ReportsView({ data }: ReportsViewProps) {
     [transactions, settings.fy_start_date, settings.fy_end_date]
   );
 
+  const laterPaymentsByTx = useMemo(
+    () => buildLaterPaymentsMap(creditPayments),
+    [creditPayments]
+  );
+
   // Monthly Data
   const monthTransactions = useMemo(
     () => fyTransactions.filter((t) => t.date.startsWith(activeMonth)),
     [fyTransactions, activeMonth]
   );
 
-  const monthIncome = monthTransactions
-    .filter((t) => t.type === 'Income')
-    .reduce((s, t) => s + t.amount, 0);
-  const monthExpenses = monthTransactions
-    .filter((t) => t.type === 'Expense')
-    .reduce((s, t) => s + t.amount, 0);
-  const monthNet = monthIncome - monthExpenses;
+  const monthTotals = useMemo(
+    () =>
+      computePeriodTotals(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date,
+        activeMonth
+      ),
+    [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date, activeMonth]
+  );
 
   const monthByLine = useMemo(() => {
     const lines = [
@@ -66,20 +80,21 @@ export function ReportsView({ data }: ReportsViewProps) {
       'General Operations',
     ] as const;
     return lines.map((line) => {
-      const income = monthTransactions
-        .filter((t) => t.type === 'Income' && t.business_line === line)
-        .reduce((s, t) => s + t.amount, 0);
-      const expenses = monthTransactions
-        .filter((t) => t.type === 'Expense' && t.business_line === line)
-        .reduce((s, t) => s + t.amount, 0);
+      const totals = computePeriodTotals(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date,
+        activeMonth,
+        line
+      );
       return {
         name: line,
-        income,
-        expenses,
-        net: income - expenses,
+        ...totals,
       };
     });
-  }, [monthTransactions]);
+  }, [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date, activeMonth]);
 
   const monthInstituteExpenses = useMemo(() => {
     const map = new Map<string, number>();
@@ -95,6 +110,7 @@ export function ReportsView({ data }: ReportsViewProps) {
 
   const monthExpensesByCategory = useMemo(() => {
     const map = new Map<string, number>();
+    map.set('Red Cherry Expenses', 0);
     for (const t of monthTransactions) {
       if (t.type !== 'Expense') continue;
       const key = t.category || 'Misc';
@@ -102,34 +118,54 @@ export function ReportsView({ data }: ReportsViewProps) {
     }
     return Array.from(map.entries())
       .map(([category, amount]) => ({ category, amount }))
-      .sort((a, b) => b.amount - a.amount);
+      .sort((a, b) => b.amount - a.amount || a.category.localeCompare(b.category));
+  }, [monthTransactions]);
+
+  const monthRedCherryExpenses = useMemo(() => {
+    return monthTransactions
+      .filter((t) => t.type === 'Expense' && t.category === 'Red Cherry Expenses')
+      .map((t) => ({
+        id: t.id,
+        date: t.date,
+        label: t.description,
+        amount: t.amount,
+      }));
   }, [monthTransactions]);
 
   // Annual Data
-  const fyIncome = fyTransactions
-    .filter((t) => t.type === 'Income')
-    .reduce((s, t) => s + t.amount, 0);
-  const fyExpenses = fyTransactions
-    .filter((t) => t.type === 'Expense')
-    .reduce((s, t) => s + t.amount, 0);
-  const fyNet = fyIncome - fyExpenses;
-  const fyMargin = fyIncome > 0 ? Math.round((fyNet / fyIncome) * 1000) / 10 : 0;
+  const fyTotals = useMemo(
+    () =>
+      computePeriodTotals(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date
+      ),
+    [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date]
+  );
+  const fyMargin =
+    fyTotals.received > 0 ? Math.round((fyTotals.netCollected / fyTotals.received) * 1000) / 10 : 0;
 
   const annualByMonth = useMemo(() => {
     return fyMonths.map((ym) => {
       const list = fyTransactions.filter((t) => t.date.startsWith(ym));
-      const inc = list.filter((t) => t.type === 'Income').reduce((s, t) => s + t.amount, 0);
-      const exp = list.filter((t) => t.type === 'Expense').reduce((s, t) => s + t.amount, 0);
+      const totals = computePeriodTotals(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date,
+        ym
+      );
       return {
         ym,
         label: formatMonthLabel(ym),
-        income: inc,
-        expenses: exp,
-        net: inc - exp,
+        ...totals,
         count: list.length,
       };
     });
-  }, [fyMonths, fyTransactions]);
+  }, [fyMonths, fyTransactions, transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date]);
 
   const fyByLine = useMemo(() => {
     const lines = [
@@ -139,20 +175,21 @@ export function ReportsView({ data }: ReportsViewProps) {
       'General Operations',
     ] as const;
     return lines.map((line) => {
-      const income = fyTransactions
-        .filter((t) => t.type === 'Income' && t.business_line === line)
-        .reduce((s, t) => s + t.amount, 0);
-      const expenses = fyTransactions
-        .filter((t) => t.type === 'Expense' && t.business_line === line)
-        .reduce((s, t) => s + t.amount, 0);
+      const totals = computePeriodTotals(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date,
+        undefined,
+        line
+      );
       return {
         name: line,
-        income,
-        expenses,
-        net: income - expenses,
+        ...totals,
       };
     });
-  }, [fyTransactions]);
+  }, [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date]);
 
   const fyInstituteExpenses = useMemo(() => {
     const map = new Map<string, number>();
@@ -168,6 +205,7 @@ export function ReportsView({ data }: ReportsViewProps) {
 
   const fyExpensesByCategory = useMemo(() => {
     const map = new Map<string, number>();
+    map.set('Red Cherry Expenses', 0);
     for (const t of fyTransactions) {
       if (t.type !== 'Expense') continue;
       const key = t.category || 'Misc';
@@ -175,7 +213,18 @@ export function ReportsView({ data }: ReportsViewProps) {
     }
     return Array.from(map.entries())
       .map(([category, amount]) => ({ category, amount }))
-      .sort((a, b) => b.amount - a.amount);
+      .sort((a, b) => b.amount - a.amount || a.category.localeCompare(b.category));
+  }, [fyTransactions]);
+
+  const fyRedCherryExpenses = useMemo(() => {
+    return fyTransactions
+      .filter((t) => t.type === 'Expense' && t.category === 'Red Cherry Expenses')
+      .map((t) => ({
+        id: t.id,
+        date: t.date,
+        label: t.description,
+        amount: t.amount,
+      }));
   }, [fyTransactions]);
 
   const topSellingItems = useMemo(() => {
@@ -235,10 +284,24 @@ export function ReportsView({ data }: ReportsViewProps) {
   function handleExportAnnualCsv() {
     downloadCsv(
       `ouzcoffee-annual-report-${settings.fy_label.replace(/\s+/g, '_')}.csv`,
-      ['Month', 'Income', 'Expenses', 'Net Profit / Loss', 'Transaction Count'],
+      ['Month', 'Total Billed', 'Amount Received', 'Expenses', 'Net Collected', 'Transaction Count'],
       [
-        ...annualByMonth.map((m) => [m.label, m.income, m.expenses, m.net, m.count]),
-        ['TOTAL', fyIncome, fyExpenses, fyNet, fyTransactions.length],
+        ...annualByMonth.map((m) => [
+          m.label,
+          m.billed,
+          m.received,
+          m.expenses,
+          m.netCollected,
+          m.count,
+        ]),
+        [
+          'TOTAL',
+          fyTotals.billed,
+          fyTotals.received,
+          fyTotals.expenses,
+          fyTotals.netCollected,
+          fyTransactions.length,
+        ],
       ]
     );
   }
@@ -341,26 +404,36 @@ export function ReportsView({ data }: ReportsViewProps) {
           {/* Monthly KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-3 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
             <div className="p-5">
-              <div className="text-xs text-stone-500">Total Income</div>
+              <div className="text-xs text-stone-500">Amount Received / Collected</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
-                {formatCurrency(monthIncome, currency)}
+                {formatCurrency(monthTotals.received, currency)}
+              </div>
+              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
+                Total Billed: {formatCurrency(monthTotals.billed, currency)}
+                {monthTotals.remainingDue > 0
+                  ? ` · Due: ${formatCurrency(monthTotals.remainingDue, currency)}`
+                  : ''}
               </div>
             </div>
             <div className="p-5">
               <div className="text-xs text-stone-500">Total Expenses</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-700">
-                {formatCurrency(monthExpenses, currency)}
+                {formatCurrency(monthTotals.expenses, currency)}
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">Net Profit / Loss</div>
+              <div className="text-xs text-stone-500">Net Collected</div>
               <div
                 className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-                  monthNet >= 0 ? 'text-stone-900' : 'text-red-700'
+                  monthTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
                 }`}
               >
-                {monthNet >= 0 ? '+' : ''}
-                {formatCurrency(monthNet, currency)}
+                {monthTotals.netCollected >= 0 ? '+' : ''}
+                {formatCurrency(monthTotals.netCollected, currency)}
+              </div>
+              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
+                Billed Net: {monthTotals.netBilled >= 0 ? '+' : ''}
+                {formatCurrency(monthTotals.netBilled, currency)}
               </div>
             </div>
           </div>
@@ -369,7 +442,7 @@ export function ReportsView({ data }: ReportsViewProps) {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="bg-white border border-stone-200 rounded-lg overflow-hidden print-break-inside-avoid">
               <div className="px-5 py-3.5 border-b border-stone-200 text-sm font-semibold text-stone-900">
-                Business Line Summary (Income · Expenses · Net)
+                Business Line Summary (Received · Expenses · Net)
               </div>
               <div className="divide-y divide-stone-100">
                 {monthByLine.map((row) => (
@@ -377,12 +450,19 @@ export function ReportsView({ data }: ReportsViewProps) {
                     <span className="text-stone-700">{row.name}</span>
                     <div className="text-right font-mono tabular-nums">
                       <div className="font-medium text-stone-900">
-                        {row.net >= 0 ? '+' : ''}
-                        {formatCurrency(row.net, currency)}
+                        {row.netCollected >= 0 ? '+' : ''}
+                        {formatCurrency(row.netCollected, currency)}
                       </div>
                       <div className="text-xs text-stone-500">
-                        +{formatCurrency(row.income, currency)} / -{formatCurrency(row.expenses, currency)}
+                        Rec: {formatCurrency(row.received, currency)}
+                        {row.billed !== row.received ? ` · Billed: ${formatCurrency(row.billed, currency)}` : ''}
+                        {' / '}Exp: {formatCurrency(row.expenses, currency)}
                       </div>
+                      {row.remainingDue > 0 && (
+                        <div className="text-xs text-amber-700">
+                          Due: {formatCurrency(row.remainingDue, currency)}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -408,6 +488,28 @@ export function ReportsView({ data }: ReportsViewProps) {
                       </span>
                     </div>
                   ))}
+                </div>
+              )}
+              {monthRedCherryExpenses.length > 0 && (
+                <div className="border-t border-stone-200 bg-stone-50/70">
+                  <div className="px-5 py-2.5 text-xs font-semibold text-stone-700">
+                    Red Cherry Expenses Breakdown
+                  </div>
+                  <div className="divide-y divide-stone-100">
+                    {monthRedCherryExpenses.map((row) => (
+                      <div
+                        key={`rc-m-${row.id}`}
+                        className="px-5 py-2 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <span className="text-stone-600 truncate">
+                          {formatDateShort(row.date)} · {row.label}
+                        </span>
+                        <span className="font-mono tabular-nums font-medium text-stone-900 shrink-0">
+                          {formatCurrency(row.amount, currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
               {monthInstituteExpenses.length > 0 && (
@@ -490,44 +592,48 @@ export function ReportsView({ data }: ReportsViewProps) {
           {/* Annual Summary */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
             <div className="p-5">
-              <div className="text-xs text-stone-500">{settings.fy_label} Income</div>
+              <div className="text-xs text-stone-500">{settings.fy_label} Received</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
-                {formatCurrency(fyIncome, currency)}
+                {formatCurrency(fyTotals.received, currency)}
               </div>
-              <div className="mt-1 text-xs text-stone-500">
-                {fyTransactions.filter((t) => t.type === 'Income').length} income entries
+              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
+                Total Billed: {formatCurrency(fyTotals.billed, currency)}
               </div>
             </div>
             <div className="p-5">
               <div className="text-xs text-stone-500">{settings.fy_label} Expenses</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-700">
-                {formatCurrency(fyExpenses, currency)}
+                {formatCurrency(fyTotals.expenses, currency)}
               </div>
               <div className="mt-1 text-xs text-stone-500">
                 {fyTransactions.filter((t) => t.type === 'Expense').length} expense entries
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">Net Profit / Loss</div>
+              <div className="text-xs text-stone-500">Net Collected</div>
               <div
                 className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-                  fyNet >= 0 ? 'text-stone-900' : 'text-red-700'
+                  fyTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
                 }`}
               >
-                {fyNet >= 0 ? '+' : ''}
-                {formatCurrency(fyNet, currency)}
+                {fyTotals.netCollected >= 0 ? '+' : ''}
+                {formatCurrency(fyTotals.netCollected, currency)}
               </div>
               <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
-                Net margin: {fyMargin}%
+                Margin: {fyMargin}% · Billed net: {formatCurrency(fyTotals.netBilled, currency)}
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">Closing Stock Valuation</div>
+              <div className="text-xs text-stone-500">Closing Stock &amp; Receivables</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-stone-900">
                 {formatCurrency(closingStockCost, currency)}
               </div>
               <div className="mt-1 text-xs text-stone-500 tabular-nums">
-                Pending course fees: <span className="font-mono">{formatCurrency(fyPendingFees, currency)}</span>
+                Credit due:{' '}
+                <span className="font-mono text-amber-700 font-medium">
+                  {formatCurrency(fyTotals.remainingDue, currency)}
+                </span>
+                {fyPendingFees > 0 ? ` · Course fees: ${formatCurrency(fyPendingFees, currency)}` : ''}
               </div>
             </div>
           </div>
@@ -536,7 +642,7 @@ export function ReportsView({ data }: ReportsViewProps) {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="bg-white border border-stone-200 rounded-lg overflow-hidden print-break-inside-avoid">
               <div className="px-5 py-3.5 border-b border-stone-200 text-sm font-semibold text-stone-900">
-                Annual Business Line Summary (Income · Expenses · Net)
+                Annual Business Line Summary (Received · Expenses · Net)
               </div>
               <div className="divide-y divide-stone-100">
                 {fyByLine.map((row) => (
@@ -544,12 +650,19 @@ export function ReportsView({ data }: ReportsViewProps) {
                     <span className="text-stone-700">{row.name}</span>
                     <div className="text-right font-mono tabular-nums">
                       <div className="font-medium text-stone-900">
-                        {row.net >= 0 ? '+' : ''}
-                        {formatCurrency(row.net, currency)}
+                        {row.netCollected >= 0 ? '+' : ''}
+                        {formatCurrency(row.netCollected, currency)}
                       </div>
                       <div className="text-xs text-stone-500">
-                        +{formatCurrency(row.income, currency)} / -{formatCurrency(row.expenses, currency)}
+                        Rec: {formatCurrency(row.received, currency)}
+                        {row.billed !== row.received ? ` · Billed: ${formatCurrency(row.billed, currency)}` : ''}
+                        {' / '}Exp: {formatCurrency(row.expenses, currency)}
                       </div>
+                      {row.remainingDue > 0 && (
+                        <div className="text-xs text-amber-700">
+                          Credit Due: {formatCurrency(row.remainingDue, currency)}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -575,6 +688,28 @@ export function ReportsView({ data }: ReportsViewProps) {
                       </span>
                     </div>
                   ))}
+                </div>
+              )}
+              {fyRedCherryExpenses.length > 0 && (
+                <div className="border-t border-stone-200 bg-stone-50/70">
+                  <div className="px-5 py-2.5 text-xs font-semibold text-stone-700">
+                    Red Cherry Expenses Breakdown
+                  </div>
+                  <div className="divide-y divide-stone-100 max-h-60 overflow-y-auto">
+                    {fyRedCherryExpenses.map((row) => (
+                      <div
+                        key={`rc-fy-${row.id}`}
+                        className="px-5 py-2 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <span className="text-stone-600 truncate">
+                          {formatDateShort(row.date)} · {row.label}
+                        </span>
+                        <span className="font-mono tabular-nums font-medium text-stone-900 shrink-0">
+                          {formatCurrency(row.amount, currency)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
               {fyInstituteExpenses.length > 0 && (
@@ -613,9 +748,10 @@ export function ReportsView({ data }: ReportsViewProps) {
                   <tr className="border-b border-stone-200 bg-stone-50 text-xs font-medium text-stone-500">
                     <th className="py-2.5 px-5">Month</th>
                     <th className="py-2.5 px-4 text-right">Entries</th>
-                    <th className="py-2.5 px-4 text-right">Income</th>
+                    <th className="py-2.5 px-4 text-right">Billed Sales</th>
+                    <th className="py-2.5 px-4 text-right">Received</th>
                     <th className="py-2.5 px-4 text-right">Expenses</th>
-                    <th className="py-2.5 px-5 text-right">Net Profit / Loss</th>
+                    <th className="py-2.5 px-5 text-right">Net Collected</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100 text-sm">
@@ -625,19 +761,22 @@ export function ReportsView({ data }: ReportsViewProps) {
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-stone-500">
                         {m.count}
                       </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-stone-700">
+                        {formatCurrency(m.billed, currency)}
+                      </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700">
-                        {formatCurrency(m.income, currency)}
+                        {formatCurrency(m.received, currency)}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-red-700">
                         {formatCurrency(m.expenses, currency)}
                       </td>
                       <td
                         className={`py-2.5 px-5 text-right font-mono tabular-nums font-medium ${
-                          m.net >= 0 ? 'text-stone-900' : 'text-red-700'
+                          m.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
                         }`}
                       >
-                        {m.net >= 0 ? '+' : ''}
-                        {formatCurrency(m.net, currency)}
+                        {m.netCollected >= 0 ? '+' : ''}
+                        {formatCurrency(m.netCollected, currency)}
                       </td>
                     </tr>
                   ))}
@@ -646,19 +785,22 @@ export function ReportsView({ data }: ReportsViewProps) {
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-stone-700">
                       {fyTransactions.length}
                     </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-stone-900">
+                      {formatCurrency(fyTotals.billed, currency)}
+                    </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700">
-                      {formatCurrency(fyIncome, currency)}
+                      {formatCurrency(fyTotals.received, currency)}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-red-700">
-                      {formatCurrency(fyExpenses, currency)}
+                      {formatCurrency(fyTotals.expenses, currency)}
                     </td>
                     <td
                       className={`py-3 px-5 text-right font-mono tabular-nums ${
-                        fyNet >= 0 ? 'text-stone-900' : 'text-red-700'
+                        fyTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
                       }`}
                     >
-                      {fyNet >= 0 ? '+' : ''}
-                      {formatCurrency(fyNet, currency)}
+                      {fyTotals.netCollected >= 0 ? '+' : ''}
+                      {formatCurrency(fyTotals.netCollected, currency)}
                     </td>
                   </tr>
                 </tbody>

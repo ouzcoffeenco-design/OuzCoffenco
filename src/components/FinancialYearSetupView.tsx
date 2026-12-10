@@ -58,6 +58,7 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
         fy_end_date: fyEndDate,
         currency: currency.trim() || 'NPR',
         business_name: businessName.trim() || 'OuzCoffee&Co.',
+        working_days: settings.working_days ?? 26,
       });
       await onRefresh();
       setFeedback({
@@ -82,7 +83,7 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
       await onRefresh();
       setFeedback({
         type: 'success',
-        text: 'Connected to Google Sheets and verified all 5 required tabs (Settings, Inventory, Transactions, Enrollments, Stock_Movements).',
+        text: 'Connected to Google Sheets and verified all 8 required tabs (Settings, Inventory, Transactions, Enrollments, Stock_Movements, Staff_List, Salary_Records, Purchases).',
       });
     } catch (err) {
       setFeedback({

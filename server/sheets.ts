@@ -2,14 +2,23 @@ import crypto from 'node:crypto';
 import { JWT } from 'google-auth-library';
 import type {
   BusinessLine,
+  CherryBatch,
+  CherryStage,
   ConnectionStatus,
+  CreditPayment,
+  CreditStatus,
   Enrollment,
   EnrollmentStatus,
   FinancialYearSettings,
   InventoryCategory,
   InventoryItem,
+  PurchaseRecord,
   StockMovement,
   StockMovementType,
+  StaffMember,
+  StaffStatus,
+  SalaryRecord,
+  SalaryRecordType,
   Transaction,
   TransactionType,
   WorkspaceData,
@@ -24,6 +33,11 @@ const TABS = {
   TRANSACTIONS: 'Transactions',
   ENROLLMENTS: 'Enrollments',
   STOCK_MOVEMENTS: 'Stock_Movements',
+  STAFF_LIST: 'Staff_List',
+  SALARY_RECORDS: 'Salary_Records',
+  PURCHASES: 'Purchases',
+  CREDIT_PAYMENTS: 'Credit_Payments',
+  CHERRY_BATCHES: 'Cherry_Batches',
 } as const;
 
 const TAB_HEADERS: Record<string, string[]> = {
@@ -59,6 +73,12 @@ const TAB_HEADERS: Record<string, string[]> = {
     'payment_method',
     'notes',
     'created_at',
+    'party_name',
+    'party_phone',
+    'payment_status',
+    'paid_amount',
+    'due_amount',
+    'fy_label',
   ],
   [TABS.ENROLLMENTS]: [
     'id',
@@ -84,6 +104,102 @@ const TAB_HEADERS: Record<string, string[]> = {
     'reference_id',
     'notes',
     'created_at',
+  ],
+  [TABS.STAFF_LIST]: [
+    'id',
+    'staff_name',
+    'role',
+    'monthly_base_salary',
+    'join_date',
+    'status',
+    'notes',
+    'updated_at',
+  ],
+  [TABS.SALARY_RECORDS]: [
+    'id',
+    'date',
+    'fy_label',
+    'month',
+    'staff_id',
+    'staff_name',
+    'record_type',
+    'base_salary',
+    'working_days',
+    'absent_days',
+    'leave_deduction',
+    'overtime_hours',
+    'overtime_bonus',
+    'advance_taken',
+    'net_paid',
+    'business_line',
+    'payment_method',
+    'notes',
+    'transaction_id',
+    'created_at',
+  ],
+  [TABS.PURCHASES]: [
+    'id',
+    'date',
+    'fy_label',
+    'month',
+    'supplier_name',
+    'item_id',
+    'item_name',
+    'category',
+    'unit_size',
+    'quantity',
+    'unit_cost',
+    'total_amount',
+    'expiry_date',
+    'payment_method',
+    'notes',
+    'transaction_id',
+    'stock_movement_id',
+    'created_at',
+  ],
+  [TABS.CREDIT_PAYMENTS]: [
+    'id',
+    'date',
+    'fy_label',
+    'transaction_id',
+    'party_name',
+    'party_phone',
+    'business_line',
+    'item_name',
+    'amount_paid',
+    'due_after',
+    'payment_method',
+    'notes',
+    'created_at',
+  ],
+  [TABS.CHERRY_BATCHES]: [
+    'id',
+    'date',
+    'fy_label',
+    'batch_name',
+    'supplier_name',
+    'process_method',
+    'stage',
+    'cherry_weight_kg',
+    'green_output_kg',
+    'roasted_weight_sent_kg',
+    'roasted_output_kg',
+    'cherry_cost',
+    'processing_cost',
+    'drying_hulling_cost',
+    'roasting_rate_per_kg',
+    'roasting_fee',
+    'packaging_cost',
+    'total_cost',
+    'active_weight_kg',
+    'cost_per_kg',
+    'bag_weight_g',
+    'cost_per_bag',
+    'target_selling_price',
+    'notes',
+    'transaction_id',
+    'created_at',
+    'purchase_id',
   ],
 };
 
@@ -270,7 +386,7 @@ export async function ensureSheetStructure(force = false): Promise<{
     if (firstRow.length === 0) {
       if (tab === TABS.SETTINGS) {
         updates.push({
-          range: `${TABS.SETTINGS}!A1:B6`,
+          range: `${TABS.SETTINGS}!A1:B7`,
           values: [
             TAB_HEADERS[TABS.SETTINGS],
             ['fy_label', DEFAULT_SETTINGS.fy_label],
@@ -278,6 +394,7 @@ export async function ensureSheetStructure(force = false): Promise<{
             ['fy_end_date', DEFAULT_SETTINGS.fy_end_date],
             ['currency', DEFAULT_SETTINGS.currency],
             ['business_name', DEFAULT_SETTINGS.business_name],
+            ['working_days', DEFAULT_SETTINGS.working_days ?? 26],
           ],
         });
       } else {
@@ -286,6 +403,11 @@ export async function ensureSheetStructure(force = false): Promise<{
           values: [TAB_HEADERS[tab]],
         });
       }
+    } else if (tab !== TABS.SETTINGS && firstRow.length < TAB_HEADERS[tab].length) {
+      updates.push({
+        range: `${tab}!A1`,
+        values: [TAB_HEADERS[tab]],
+      });
     }
   });
 
@@ -325,12 +447,14 @@ function parseSettings(rows: unknown[][]): FinancialYearSettings {
     const v = str(rows[i]?.[1]);
     if (k) map[k] = v;
   }
+  const parsedDays = Number(map.working_days);
   return {
     fy_label: map.fy_label || DEFAULT_SETTINGS.fy_label,
     fy_start_date: map.fy_start_date || DEFAULT_SETTINGS.fy_start_date,
     fy_end_date: map.fy_end_date || DEFAULT_SETTINGS.fy_end_date,
     currency: map.currency || DEFAULT_SETTINGS.currency,
     business_name: map.business_name || DEFAULT_SETTINGS.business_name,
+    working_days: Number.isFinite(parsedDays) && parsedDays >= 1 && parsedDays <= 31 ? parsedDays : 26,
   };
 }
 
@@ -341,13 +465,7 @@ function parseInventory(rows: unknown[][]): InventoryItem[] {
     const id = str(r[0]);
     const itemName = str(r[1]);
     if (!id || !itemName) continue;
-    const categoryRaw = str(r[2]);
-    const category: InventoryCategory =
-      categoryRaw === 'Coffee Beans' ||
-      categoryRaw === 'Gadgets & Machines' ||
-      categoryRaw === 'Institute Supplies'
-        ? categoryRaw
-        : 'Coffee Beans';
+    const category = normalizeInventoryCategory(r[2]);
 
     items.push({
       id,
@@ -384,6 +502,19 @@ function parseTransactions(rows: unknown[][]): Transaction[] {
         ? blRaw
         : 'General Operations';
 
+    const amount = num(r[10]);
+    const hasDueCol = str(r[20]) !== '';
+    const rawDue =
+      type === 'Income' && (business_line === 'Coffee Beans' || business_line === 'Gadgets & Machines') && hasDueCol
+        ? Math.max(0, num(r[20]))
+        : 0;
+    const rawPaid =
+      type === 'Income' && str(r[19]) !== ''
+        ? Math.max(0, Math.min(amount, num(r[19])))
+        : Math.max(0, amount - rawDue);
+    const payment_status: CreditStatus =
+      rawDue <= 0 ? 'Paid' : rawPaid > 0 ? 'Partial' : 'Due';
+
     list.push({
       id,
       date: str(r[1]),
@@ -395,12 +526,18 @@ function parseTransactions(rows: unknown[][]): Transaction[] {
       item_name: str(r[7]),
       quantity: num(r[8]),
       unit_price: num(r[9]),
-      amount: num(r[10]),
+      amount,
       student_name: str(r[11]),
       course_name: str(r[12]),
       payment_method: str(r[13]) || 'Cash',
       notes: str(r[14]),
       created_at: str(r[15]),
+      party_name: str(r[16]),
+      party_phone: str(r[17]),
+      payment_status,
+      paid_amount: rawPaid,
+      due_amount: rawDue,
+      fy_label: str(r[21]),
     });
   }
   return list.sort((a, b) => {
@@ -475,6 +612,231 @@ function parseStockMovements(rows: unknown[][]): StockMovement[] {
   });
 }
 
+function parseStaffList(rows: unknown[][]): StaffMember[] {
+  const list: StaffMember[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    const staffName = str(r[1]);
+    if (!id || !staffName) continue;
+    const statusRaw = str(r[5]);
+    const status: StaffStatus = statusRaw === 'Inactive' ? 'Inactive' : 'Active';
+
+    list.push({
+      id,
+      staff_name: staffName,
+      role: str(r[2]) || 'Staff',
+      monthly_base_salary: num(r[3]),
+      join_date: str(r[4]),
+      status,
+      notes: str(r[6]),
+      updated_at: str(r[7]),
+    });
+  }
+  return list.sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'Active' ? -1 : 1;
+    return a.staff_name.localeCompare(b.staff_name);
+  });
+}
+
+function parseSalaryRecords(rows: unknown[][]): SalaryRecord[] {
+  const list: SalaryRecord[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    if (!id) continue;
+    const typeRaw = str(r[6]);
+    const record_type: SalaryRecordType = typeRaw === 'Advance' ? 'Advance' : 'Salary';
+    const blRaw = str(r[15]);
+    const business_line: BusinessLine =
+      blRaw === 'Barista Institute' ||
+      blRaw === 'Coffee Beans' ||
+      blRaw === 'Gadgets & Machines' ||
+      blRaw === 'General Operations'
+        ? blRaw
+        : 'General Operations';
+
+    list.push({
+      id,
+      date: str(r[1]),
+      fy_label: str(r[2]),
+      month: str(r[3]),
+      staff_id: str(r[4]),
+      staff_name: str(r[5]),
+      record_type,
+      base_salary: num(r[7]),
+      working_days: num(r[8]) || 26,
+      absent_days: num(r[9]),
+      leave_deduction: num(r[10]),
+      overtime_hours: num(r[11]),
+      overtime_bonus: num(r[12]),
+      advance_taken: num(r[13]),
+      net_paid: num(r[14]),
+      business_line,
+      payment_method: str(r[16]) || 'Cash',
+      notes: str(r[17]),
+      transaction_id: str(r[18]),
+      created_at: str(r[19]),
+    });
+  }
+  return list.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+function parsePurchases(rows: unknown[][]): PurchaseRecord[] {
+  const list: PurchaseRecord[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    if (!id) continue;
+    const category = normalizeInventoryCategory(r[7]);
+
+    list.push({
+      id,
+      date: str(r[1]),
+      fy_label: str(r[2]),
+      month: str(r[3]),
+      supplier_name: str(r[4]),
+      item_id: str(r[5]),
+      item_name: str(r[6]),
+      category,
+      unit_size: str(r[8]) || '1 unit',
+      quantity: num(r[9]),
+      unit_cost: num(r[10]),
+      total_amount: num(r[11]),
+      expiry_date: str(r[12]),
+      payment_method: str(r[13]) || 'Cash',
+      notes: str(r[14]),
+      transaction_id: str(r[15]),
+      stock_movement_id: str(r[16]),
+      created_at: str(r[17]),
+    });
+  }
+  return list.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+function parseCreditPayments(rows: unknown[][]): CreditPayment[] {
+  const list: CreditPayment[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    if (!id) continue;
+    const blRaw = str(r[6]);
+    const business_line: 'Coffee Beans' | 'Gadgets & Machines' =
+      blRaw === 'Gadgets & Machines' ? 'Gadgets & Machines' : 'Coffee Beans';
+
+    list.push({
+      id,
+      date: str(r[1]),
+      fy_label: str(r[2]),
+      transaction_id: str(r[3]),
+      party_name: str(r[4]),
+      party_phone: str(r[5]),
+      business_line,
+      item_name: str(r[7]),
+      amount_paid: num(r[8]),
+      due_after: num(r[9]),
+      payment_method: str(r[10]) || 'Cash',
+      notes: str(r[11]),
+      created_at: str(r[12]),
+    });
+  }
+  return list.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+function normalizeCherryStage(raw: unknown): CherryStage {
+  const s = str(raw);
+  if (
+    s === 'Fresh Cherry' ||
+    s === 'Processing/Drying' ||
+    s === 'Parchment/Green Ready' ||
+    s === 'Roasted/Completed'
+  ) {
+    return s;
+  }
+  return 'Fresh Cherry';
+}
+
+function parseCherryBatches(rows: unknown[][]): CherryBatch[] {
+  const list: CherryBatch[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    const batchName = str(r[3]);
+    if (!id || !batchName) continue;
+    const cherryWeightKg = num(r[7]);
+    const greenOutputKg = num(r[8]);
+    const roastedWeightSentKg = num(r[9]);
+    const roastedOutputKg = num(r[10]);
+    const activeWeightKg =
+      num(r[18]) > 0
+        ? num(r[18])
+        : roastedOutputKg > 0
+        ? roastedOutputKg
+        : greenOutputKg > 0
+        ? greenOutputKg
+        : cherryWeightKg;
+    const totalCost = num(r[17]);
+    const costPerKg =
+      num(r[19]) > 0
+        ? num(r[19])
+        : activeWeightKg > 0
+        ? Number((totalCost / activeWeightKg).toFixed(2))
+        : 0;
+    const bagWeightG = num(r[20]) > 0 ? num(r[20]) : 250;
+    const costPerBag =
+      num(r[21]) > 0
+        ? num(r[21])
+        : Number(((costPerKg * bagWeightG) / 1000).toFixed(2));
+
+    list.push({
+      id,
+      date: str(r[1]),
+      fy_label: str(r[2]),
+      batch_name: batchName,
+      supplier_name: str(r[4]),
+      process_method: str(r[5]) || 'Natural',
+      stage: normalizeCherryStage(r[6]),
+      cherry_weight_kg: cherryWeightKg,
+      green_output_kg: greenOutputKg,
+      roasted_weight_sent_kg: roastedWeightSentKg,
+      roasted_output_kg: roastedOutputKg,
+      cherry_cost: num(r[11]),
+      processing_cost: num(r[12]),
+      drying_hulling_cost: num(r[13]),
+      roasting_rate_per_kg: num(r[14]) || 100,
+      roasting_fee: num(r[15]),
+      packaging_cost: num(r[16]),
+      total_cost: totalCost,
+      active_weight_kg: activeWeightKg,
+      cost_per_kg: costPerKg,
+      bag_weight_g: bagWeightG,
+      cost_per_bag: costPerBag,
+      target_selling_price: num(r[22]),
+      notes: str(r[23]),
+      transaction_id: str(r[24]),
+      created_at: str(r[25]),
+      purchase_id: str(r[26]),
+    });
+  }
+  return list.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
 export async function getConnectionStatus(): Promise<ConnectionStatus> {
   const cfg = getEnvConfig();
   if (cfg.missingEnvVars.length > 0) {
@@ -534,6 +896,11 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       transactions: [],
       enrollments: [],
       stockMovements: [],
+      staffList: [],
+      salaryRecords: [],
+      purchases: [],
+      creditPayments: [],
+      cherryBatches: [],
     };
   }
 
@@ -542,9 +909,14 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
     const ranges = [
       `${TABS.SETTINGS}!A1:B50`,
       `${TABS.INVENTORY}!A1:L5000`,
-      `${TABS.TRANSACTIONS}!A1:P10000`,
+      `${TABS.TRANSACTIONS}!A1:V10000`,
       `${TABS.ENROLLMENTS}!A1:K5000`,
       `${TABS.STOCK_MOVEMENTS}!A1:J10000`,
+      `${TABS.STAFF_LIST}!A1:H2000`,
+      `${TABS.SALARY_RECORDS}!A1:T10000`,
+      `${TABS.PURCHASES}!A1:R10000`,
+      `${TABS.CREDIT_PAYMENTS}!A1:M10000`,
+      `${TABS.CHERRY_BATCHES}!A1:AA5000`,
     ]
       .map((r) => `ranges=${encodeURIComponent(r)}`)
       .join('&');
@@ -567,6 +939,11 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       transactions: parseTransactions(vr[2]?.values || []),
       enrollments: parseEnrollments(vr[3]?.values || []),
       stockMovements: parseStockMovements(vr[4]?.values || []),
+      staffList: parseStaffList(vr[5]?.values || []),
+      salaryRecords: parseSalaryRecords(vr[6]?.values || []),
+      purchases: parsePurchases(vr[7]?.values || []),
+      creditPayments: parseCreditPayments(vr[8]?.values || []),
+      cherryBatches: parseCherryBatches(vr[9]?.values || []),
     };
   } catch (err) {
     return {
@@ -585,6 +962,11 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       transactions: [],
       enrollments: [],
       stockMovements: [],
+      staffList: [],
+      salaryRecords: [],
+      purchases: [],
+      creditPayments: [],
+      cherryBatches: [],
     };
   }
 }
@@ -610,6 +992,37 @@ async function updateRow(cfg: EnvConfig, range: string, row: unknown[]): Promise
 async function getTabRows(cfg: EnvConfig, range: string): Promise<unknown[][]> {
   const res = await sheetsFetch<ValuesGetResponse>(cfg, `/values/${encodeURIComponent(range)}`);
   return res.values || [];
+}
+
+async function deleteRowsByIndices(
+  cfg: EnvConfig,
+  tab: string,
+  rowIndices: number[]
+): Promise<void> {
+  const uniqueDesc = Array.from(new Set(rowIndices.filter((i) => i > 0))).sort((a, b) => b - a);
+  if (uniqueDesc.length === 0) return;
+
+  const meta = await ensureSheetStructure(false);
+  const sheetId = meta.sheetIds[tab];
+  if (sheetId === undefined) {
+    throw new Error(`Sheet tab "${tab}" not found.`);
+  }
+
+  await sheetsFetch(cfg, ':batchUpdate', {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: uniqueDesc.map((rowIndex) => ({
+        deleteDimension: {
+          range: {
+            sheetId,
+            dimension: 'ROWS',
+            startIndex: rowIndex,
+            endIndex: rowIndex + 1,
+          },
+        },
+      })),
+    }),
+  });
 }
 
 async function deleteRowById(cfg: EnvConfig, tab: string, id: string): Promise<void> {
@@ -647,11 +1060,17 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
+  const existingRows = await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`);
+  const existing = parseSettings(existingRows);
+
   const fyLabel = str(input.fy_label);
   const fyStart = str(input.fy_start_date);
   const fyEnd = str(input.fy_end_date);
   const currency = str(input.currency) || 'NPR';
   const businessName = str(input.business_name) || 'OuzCoffee&Co.';
+  const rawWorkingDays =
+    input.working_days !== undefined ? num(input.working_days) : existing.working_days ?? 26;
+  const workingDays = Math.min(31, Math.max(1, Math.round(rawWorkingDays || 26)));
 
   if (!fyLabel || !/^\d{4}-\d{2}-\d{2}$/.test(fyStart) || !/^\d{4}-\d{2}-\d{2}$/.test(fyEnd)) {
     throw new Error('Please provide a valid Financial Year label and YYYY-MM-DD start/end dates.');
@@ -660,7 +1079,7 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
     throw new Error('Financial Year end date must be after start date.');
   }
 
-  await sheetsFetch(cfg, `/values/${encodeURIComponent(`${TABS.SETTINGS}!A1:B6`)}?valueInputOption=RAW`, {
+  await sheetsFetch(cfg, `/values/${encodeURIComponent(`${TABS.SETTINGS}!A1:B7`)}?valueInputOption=RAW`, {
     method: 'PUT',
     body: JSON.stringify({
       values: [
@@ -670,6 +1089,7 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
         ['fy_end_date', fyEnd],
         ['currency', currency],
         ['business_name', businessName],
+        ['working_days', workingDays],
       ],
     }),
   });
@@ -680,6 +1100,7 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
     fy_end_date: fyEnd,
     currency,
     business_name: businessName,
+    working_days: workingDays,
   };
 }
 
@@ -904,6 +1325,12 @@ export interface TransactionInput {
   course_name?: string;
   payment_method?: string;
   notes?: string;
+  party_name?: string;
+  party_phone?: string;
+  payment_status?: CreditStatus;
+  paid_amount?: number;
+  due_amount?: number;
+  fy_label?: string;
 }
 
 export async function createTransaction(input: TransactionInput): Promise<Transaction> {
@@ -921,6 +1348,56 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
   }
   if (amount <= 0) {
     throw new Error('Amount must be greater than zero.');
+  }
+
+  const isCreditEligibleSale =
+    type === 'Income' &&
+    (input.business_line === 'Coffee Beans' || input.business_line === 'Gadgets & Machines');
+
+  const requestedCredit =
+    input.payment_status === 'Partial' ||
+    input.payment_status === 'Due' ||
+    (input.due_amount !== undefined && num(input.due_amount) > 0) ||
+    (input.paid_amount !== undefined && num(input.paid_amount) < amount);
+
+  if (!isCreditEligibleSale && requestedCredit) {
+    throw new Error(
+      'Credit and partial payments are only allowed for Coffee Beans and Gadgets & Machines sales.'
+    );
+  }
+
+  let paidAmount = amount;
+  let dueAmount = 0;
+  let paymentStatus: CreditStatus = 'Paid';
+  const partyName = str(input.party_name);
+  const partyPhone = str(input.party_phone);
+
+  if (isCreditEligibleSale) {
+    if (input.payment_status === 'Due') {
+      paidAmount = 0;
+    } else if (input.paid_amount !== undefined) {
+      paidAmount = num(input.paid_amount);
+    } else {
+      paidAmount = amount;
+    }
+
+    if (paidAmount < 0 || paidAmount > amount) {
+      throw new Error('Amount paid must be between 0 and the total sale amount.');
+    }
+
+    dueAmount = Math.max(0, Number((amount - paidAmount).toFixed(2)));
+    paidAmount = Number((amount - dueAmount).toFixed(2));
+    paymentStatus = dueAmount === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Due';
+
+    if (dueAmount > 0 && !partyName) {
+      throw new Error('Party / Customer Name is required when remaining due is greater than zero.');
+    }
+  }
+
+  let fyLabel = str(input.fy_label);
+  if (!fyLabel && dueAmount > 0) {
+    const settingsRows = await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`);
+    fyLabel = parseSettings(settingsRows).fy_label;
   }
 
   const now = new Date().toISOString();
@@ -951,7 +1428,11 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
         nextStock = item.current_stock - quantity;
         movementType = 'Sale';
         delta = -quantity;
-      } else if (type === 'Expense' && str(input.category) === 'Inventory Purchase') {
+      } else if (
+        type === 'Expense' &&
+        (str(input.category) === 'Inventory / Stock Purchases' ||
+          str(input.category) === 'Inventory Purchase')
+      ) {
         nextStock = item.current_stock + quantity;
         movementType = 'Purchase';
         delta = quantity;
@@ -1011,6 +1492,12 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
     payment_method: str(input.payment_method) || 'Cash',
     notes: str(input.notes),
     created_at: now,
+    party_name: partyName,
+    party_phone: partyPhone,
+    payment_status: paymentStatus,
+    paid_amount: paidAmount,
+    due_amount: dueAmount,
+    fy_label: fyLabel,
   };
 
   await appendRow(cfg, TABS.TRANSACTIONS, [
@@ -1030,6 +1517,12 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
     tx.payment_method,
     tx.notes,
     tx.created_at,
+    tx.party_name || '',
+    tx.party_phone || '',
+    tx.payment_status || 'Paid',
+    tx.paid_amount ?? tx.amount,
+    tx.due_amount ?? 0,
+    tx.fy_label || '',
   ]);
 
   return tx;
@@ -1197,4 +1690,1901 @@ export async function recordEnrollmentPayment(
   ]);
 
   return updated;
+}
+
+export interface StaffInput {
+  staff_name: string;
+  role: string;
+  monthly_base_salary: number;
+  join_date?: string;
+  status?: StaffStatus;
+  notes?: string;
+}
+
+export async function createStaffMember(input: StaffInput): Promise<StaffMember> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const staffName = str(input.staff_name);
+  const role = str(input.role) || 'Barista';
+  const baseSalary = Math.max(0, num(input.monthly_base_salary));
+  const joinDate = str(input.join_date) || new Date().toISOString().slice(0, 10);
+  const status: StaffStatus = input.status === 'Inactive' ? 'Inactive' : 'Active';
+
+  if (!staffName) {
+    throw new Error('Staff name is required.');
+  }
+  if (baseSalary <= 0) {
+    throw new Error('Monthly base salary must be greater than zero.');
+  }
+
+  const now = new Date().toISOString();
+  const member: StaffMember = {
+    id: genId('STF'),
+    staff_name: staffName,
+    role,
+    monthly_base_salary: baseSalary,
+    join_date: joinDate,
+    status,
+    notes: str(input.notes),
+    updated_at: now,
+  };
+
+  await appendRow(cfg, TABS.STAFF_LIST, [
+    member.id,
+    member.staff_name,
+    member.role,
+    member.monthly_base_salary,
+    member.join_date,
+    member.status,
+    member.notes,
+    member.updated_at,
+  ]);
+
+  return member;
+}
+
+export async function updateStaffMember(id: string, input: StaffInput): Promise<StaffMember> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.STAFF_LIST}!A1:H2000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (rowIndex === -1) throw new Error('Staff member not found.');
+
+  const staffName = str(input.staff_name);
+  const role = str(input.role) || 'Barista';
+  const baseSalary = Math.max(0, num(input.monthly_base_salary));
+  const joinDate = str(input.join_date) || str(rows[rowIndex][4]) || new Date().toISOString().slice(0, 10);
+  const status: StaffStatus = input.status === 'Inactive' ? 'Inactive' : 'Active';
+
+  if (!staffName) {
+    throw new Error('Staff name is required.');
+  }
+  if (baseSalary <= 0) {
+    throw new Error('Monthly base salary must be greater than zero.');
+  }
+
+  const now = new Date().toISOString();
+  const updated: StaffMember = {
+    id,
+    staff_name: staffName,
+    role,
+    monthly_base_salary: baseSalary,
+    join_date: joinDate,
+    status,
+    notes: str(input.notes),
+    updated_at: now,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.STAFF_LIST}!A${sheetRowNum}:H${sheetRowNum}`, [
+    updated.id,
+    updated.staff_name,
+    updated.role,
+    updated.monthly_base_salary,
+    updated.join_date,
+    updated.status,
+    updated.notes,
+    updated.updated_at,
+  ]);
+
+  return updated;
+}
+
+export async function deleteStaffMember(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await deleteRowById(cfg, TABS.STAFF_LIST, id);
+}
+
+export interface SalaryRecordInput {
+  date: string;
+  fy_label: string;
+  month: string;
+  staff_id: string;
+  record_type: SalaryRecordType;
+  working_days?: number;
+  absent_days?: number;
+  leave_deduction?: number;
+  overtime_hours?: number;
+  overtime_bonus?: number;
+  advance_taken?: number;
+  net_paid: number;
+  business_line?: BusinessLine;
+  payment_method?: string;
+  notes?: string;
+}
+
+export async function createSalaryRecord(input: SalaryRecordInput): Promise<SalaryRecord> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Payout date must be in YYYY-MM-DD format.');
+  }
+
+  const month = str(input.month) || date.slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    throw new Error('Salary month must be in YYYY-MM format.');
+  }
+
+  const staffId = str(input.staff_id);
+  const staffRows = await getTabRows(cfg, `${TABS.STAFF_LIST}!A1:H2000`);
+  const staffRow = staffRows.find((r, idx) => idx > 0 && str(r[0]) === staffId);
+  if (!staffRow) {
+    throw new Error('Selected staff member was not found.');
+  }
+
+  const staff = parseStaffList([TAB_HEADERS[TABS.STAFF_LIST], staffRow])[0];
+  const recordType: SalaryRecordType = input.record_type === 'Advance' ? 'Advance' : 'Salary';
+  const netPaid = Math.max(0, num(input.net_paid));
+
+  const workingDays = Math.min(31, Math.max(1, Math.round(num(input.working_days) || 26)));
+  const absentDays = recordType === 'Advance' ? 0 : Math.max(0, num(input.absent_days));
+  const leaveDeduction = recordType === 'Advance' ? 0 : Math.max(0, num(input.leave_deduction));
+  const overtimeHours = recordType === 'Advance' ? 0 : Math.max(0, num(input.overtime_hours));
+  const overtimeBonus = recordType === 'Advance' ? 0 : Math.max(0, num(input.overtime_bonus));
+  const advanceTaken =
+    recordType === 'Advance' ? netPaid : Math.max(0, num(input.advance_taken));
+
+  if (recordType === 'Advance' && netPaid <= 0) {
+    throw new Error('Advance amount must be greater than zero.');
+  }
+  if (recordType === 'Salary' && netPaid <= 0 && advanceTaken <= 0 && leaveDeduction <= 0) {
+    throw new Error('Amount paid must be greater than zero.');
+  }
+
+  const businessLine: BusinessLine =
+    input.business_line === 'Barista Institute' ||
+    input.business_line === 'Coffee Beans' ||
+    input.business_line === 'Gadgets & Machines' ||
+    input.business_line === 'General Operations'
+      ? input.business_line
+      : 'General Operations';
+
+  const paymentMethod = str(input.payment_method) || 'Cash';
+  const fyLabel = str(input.fy_label) || DEFAULT_SETTINGS.fy_label;
+  const now = new Date().toISOString();
+  const salaryId = genId('SAL');
+  const txId = netPaid > 0 ? genId('TXN') : '';
+
+  if (netPaid > 0) {
+    const txDescription =
+      recordType === 'Advance'
+        ? `Salary Advance — ${staff.staff_name} (${month})`
+        : `Salary Payout — ${staff.staff_name} (${month})`;
+
+    const txNotesParts = [
+      `Ref: ${salaryId}`,
+      leaveDeduction > 0 ? `Leave -${leaveDeduction}` : '',
+      overtimeBonus > 0 ? `OT +${overtimeBonus}` : '',
+      str(input.notes),
+    ].filter(Boolean);
+
+    await appendRow(cfg, TABS.TRANSACTIONS, [
+      txId,
+      date,
+      'Expense',
+      businessLine,
+      'Salaries',
+      txDescription,
+      '',
+      '',
+      1,
+      netPaid,
+      netPaid,
+      staff.staff_name,
+      staff.role,
+      paymentMethod,
+      txNotesParts.join(' · '),
+      now,
+    ]);
+  }
+
+  const record: SalaryRecord = {
+    id: salaryId,
+    date,
+    fy_label: fyLabel,
+    month,
+    staff_id: staff.id,
+    staff_name: staff.staff_name,
+    record_type: recordType,
+    base_salary: staff.monthly_base_salary,
+    working_days: workingDays,
+    absent_days: absentDays,
+    leave_deduction: leaveDeduction,
+    overtime_hours: overtimeHours,
+    overtime_bonus: overtimeBonus,
+    advance_taken: advanceTaken,
+    net_paid: netPaid,
+    business_line: businessLine,
+    payment_method: paymentMethod,
+    notes: str(input.notes),
+    transaction_id: txId,
+    created_at: now,
+  };
+
+  await appendRow(cfg, TABS.SALARY_RECORDS, [
+    record.id,
+    record.date,
+    record.fy_label,
+    record.month,
+    record.staff_id,
+    record.staff_name,
+    record.record_type,
+    record.base_salary,
+    record.working_days,
+    record.absent_days,
+    record.leave_deduction,
+    record.overtime_hours,
+    record.overtime_bonus,
+    record.advance_taken,
+    record.net_paid,
+    record.business_line,
+    record.payment_method,
+    record.notes,
+    record.transaction_id,
+    record.created_at,
+  ]);
+
+  return record;
+}
+
+export async function deleteSalaryRecord(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.SALARY_RECORDS}!A1:T10000`);
+  const row = rows.find((r, idx) => idx > 0 && str(r[0]) === id);
+  if (!row) {
+    throw new Error(`Salary record ${id} was not found.`);
+  }
+  const txId = str(row[18]);
+
+  await deleteRowById(cfg, TABS.SALARY_RECORDS, id);
+
+  if (txId) {
+    try {
+      await deleteRowById(cfg, TABS.TRANSACTIONS, txId);
+    } catch {
+      // ignore if linked transaction was already removed manually
+    }
+  }
+}
+
+function mapCategoryToBusinessLine(category: InventoryCategory): BusinessLine {
+  if (
+    category === 'Coffee Beans' ||
+    category === 'Red Cherry' ||
+    category === 'Green Beans'
+  ) {
+    return 'Coffee Beans';
+  }
+  if (category === 'Gadgets & Machines') return 'Gadgets & Machines';
+  return 'Barista Institute';
+}
+
+function normalizeInventoryCategory(raw: unknown): InventoryCategory {
+  const s = str(raw);
+  if (
+    s === 'Coffee Beans' ||
+    s === 'Red Cherry' ||
+    s === 'Green Beans' ||
+    s === 'Gadgets & Machines' ||
+    s === 'Institute Supplies'
+  ) {
+    return s;
+  }
+  if (s === 'Coffee Gadgets & Machines') {
+    return 'Gadgets & Machines';
+  }
+  return 'Coffee Beans';
+}
+
+export interface PurchaseInput {
+  date: string;
+  fy_label?: string;
+  supplier_name?: string;
+  item_id?: string;
+  item_name?: string;
+  category?: InventoryCategory;
+  unit_size?: string;
+  selling_price?: number;
+  low_stock_alert?: number;
+  quantity: number;
+  unit_cost: number;
+  total_amount?: number;
+  expiry_date?: string;
+  payment_method?: string;
+  notes?: string;
+}
+
+export async function createPurchase(input: PurchaseInput): Promise<PurchaseRecord> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Purchase date must be in YYYY-MM-DD format.');
+  }
+
+  const quantity = num(input.quantity);
+  if (quantity <= 0) {
+    throw new Error('Quantity purchased must be greater than zero.');
+  }
+
+  const unitCostInput = Math.max(0, num(input.unit_cost));
+  const totalAmountInput = num(input.total_amount);
+  const totalAmount = totalAmountInput > 0 ? totalAmountInput : quantity * unitCostInput;
+  if (totalAmount <= 0) {
+    throw new Error('Total purchase amount must be greater than zero.');
+  }
+  const unitCost = unitCostInput > 0 ? unitCostInput : Math.round((totalAmount / quantity) * 100) / 100;
+
+  const settingsRows = await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`);
+  const currentSettings = parseSettings(settingsRows);
+  const fyLabel = str(input.fy_label) || currentSettings.fy_label;
+  const month = date.slice(0, 7);
+  const supplierName = str(input.supplier_name);
+  const expiryDate = str(input.expiry_date);
+  const paymentMethod = str(input.payment_method) || 'Cash';
+  const notes = str(input.notes);
+  const now = new Date().toISOString();
+
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  let itemId = str(input.item_id);
+  let itemName = str(input.item_name);
+  let category = normalizeInventoryCategory(input.category);
+  let unitSize = str(input.unit_size);
+  let stockAfter = quantity;
+
+  if (!itemId) {
+    if (!itemName && (category === 'Red Cherry' || category === 'Green Beans')) {
+      itemName = category;
+    }
+    if (itemName) {
+      const matchedRow = invRows.find(
+        (r, idx) =>
+          idx > 0 &&
+          str(r[1]).toLowerCase() === itemName.toLowerCase() &&
+          normalizeInventoryCategory(r[2]) === category
+      );
+      if (matchedRow) {
+        itemId = str(matchedRow[0]);
+      }
+    }
+  }
+
+  if (itemId) {
+    const rowIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === itemId);
+    if (rowIndex === -1) {
+      throw new Error('Selected inventory item was not found.');
+    }
+    const existing = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[rowIndex]])[0];
+    itemName = existing.item_name;
+    category = existing.category;
+    unitSize = existing.unit_size;
+    stockAfter = existing.current_stock + quantity;
+
+    const sheetRowNum = rowIndex + 1;
+    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+      existing.id,
+      existing.item_name,
+      existing.category,
+      existing.unit_size,
+      unitCost > 0 ? unitCost : existing.purchase_price,
+      existing.selling_price,
+      stockAfter,
+      existing.low_stock_alert,
+      existing.roast_batch,
+      existing.roast_date,
+      expiryDate || existing.expiry_date,
+      now,
+    ]);
+  } else {
+    if (!itemName) {
+      throw new Error('Please select an existing item or enter a new item name.');
+    }
+    itemId = genId('INV');
+    unitSize =
+      unitSize ||
+      (category === 'Red Cherry' || category === 'Green Beans'
+        ? '1 kg'
+        : category === 'Coffee Beans'
+        ? '250g bag'
+        : '1 unit');
+    const sellingPrice = Math.max(0, num(input.selling_price));
+    const lowStockAlert = Math.max(0, num(input.low_stock_alert ?? 5));
+
+    await appendRow(cfg, TABS.INVENTORY, [
+      itemId,
+      itemName,
+      category,
+      unitSize,
+      unitCost,
+      sellingPrice,
+      stockAfter,
+      lowStockAlert,
+      '',
+      '',
+      expiryDate,
+      now,
+    ]);
+  }
+
+  const purchaseId = genId('PUR');
+  const txId = genId('TXN');
+  const stkId = genId('STK');
+  const businessLine = mapCategoryToBusinessLine(category);
+
+  const stockNote = [
+    supplierName ? `Supplier: ${supplierName}` : 'Purchase restock',
+    notes,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  await appendRow(cfg, TABS.STOCK_MOVEMENTS, [
+    stkId,
+    date,
+    itemId,
+    itemName,
+    'Purchase',
+    quantity,
+    stockAfter,
+    purchaseId,
+    stockNote,
+    now,
+  ]);
+
+  const txDescription = supplierName
+    ? `Purchase: ${itemName} (${quantity}) — ${supplierName}`
+    : `Purchase: ${itemName} (${quantity})`;
+  const txNotes = [`Ref: ${purchaseId}`, notes].filter(Boolean).join(' · ');
+
+  await appendRow(cfg, TABS.TRANSACTIONS, [
+    txId,
+    date,
+    'Expense',
+    businessLine,
+    'Inventory / Stock Purchases',
+    txDescription,
+    itemId,
+    itemName,
+    quantity,
+    unitCost,
+    totalAmount,
+    '',
+    '',
+    paymentMethod,
+    txNotes,
+    now,
+  ]);
+
+  const record: PurchaseRecord = {
+    id: purchaseId,
+    date,
+    fy_label: fyLabel,
+    month,
+    supplier_name: supplierName,
+    item_id: itemId,
+    item_name: itemName,
+    category,
+    unit_size: unitSize,
+    quantity,
+    unit_cost: unitCost,
+    total_amount: totalAmount,
+    expiry_date: expiryDate,
+    payment_method: paymentMethod,
+    notes,
+    transaction_id: txId,
+    stock_movement_id: stkId,
+    created_at: now,
+  };
+
+  await appendRow(cfg, TABS.PURCHASES, [
+    record.id,
+    record.date,
+    record.fy_label,
+    record.month,
+    record.supplier_name,
+    record.item_id,
+    record.item_name,
+    record.category,
+    record.unit_size,
+    record.quantity,
+    record.unit_cost,
+    record.total_amount,
+    record.expiry_date,
+    record.payment_method,
+    record.notes,
+    record.transaction_id,
+    record.stock_movement_id,
+    record.created_at,
+  ]);
+
+  return record;
+}
+
+export async function updatePurchase(id: string, input: PurchaseInput): Promise<PurchaseRecord> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:R10000`);
+  const purRowIndex = purRows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (purRowIndex === -1) {
+    throw new Error(`Purchase record ${id} was not found.`);
+  }
+  const existing = parsePurchases([TAB_HEADERS[TABS.PURCHASES], purRows[purRowIndex]])[0];
+
+  const date = str(input.date) || existing.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Purchase date must be in YYYY-MM-DD format.');
+  }
+
+  const nextQty = num(input.quantity);
+  if (nextQty <= 0) {
+    throw new Error('Quantity purchased must be greater than zero.');
+  }
+
+  const unitCostInput = Math.max(0, num(input.unit_cost));
+  const totalAmountInput = num(input.total_amount);
+  const nextTotal = totalAmountInput > 0 ? totalAmountInput : nextQty * unitCostInput;
+  if (nextTotal <= 0) {
+    throw new Error('Total purchase amount must be greater than zero.');
+  }
+  const nextUnitCost = unitCostInput > 0 ? unitCostInput : Math.round((nextTotal / nextQty) * 100) / 100;
+
+  const supplierName = input.supplier_name !== undefined ? str(input.supplier_name) : existing.supplier_name;
+  const expiryDate = input.expiry_date !== undefined ? str(input.expiry_date) : existing.expiry_date;
+  const paymentMethod = str(input.payment_method) || existing.payment_method || 'Cash';
+  const notes = input.notes !== undefined ? str(input.notes) : existing.notes;
+  const month = date.slice(0, 7);
+  const fyLabel = str(input.fy_label) || existing.fy_label;
+  const now = new Date().toISOString();
+
+  // Synchronize inventory stock count (handle same item vs changed item)
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const targetItemId = str(input.item_id) || existing.item_id;
+  let nextItemName = existing.item_name;
+  let nextCategory = existing.category;
+  let nextUnitSize = existing.unit_size;
+  let stockAfter = 0;
+
+  if (targetItemId === existing.item_id) {
+    const invIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === targetItemId);
+    if (invIndex !== -1) {
+      const invItem = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[invIndex]])[0];
+      const qtyDelta = nextQty - existing.quantity;
+      stockAfter = Math.max(0, invItem.current_stock + qtyDelta);
+      nextItemName = invItem.item_name;
+      nextCategory = invItem.category;
+      nextUnitSize = invItem.unit_size;
+
+      const invSheetRowNum = invIndex + 1;
+      await updateRow(cfg, `${TABS.INVENTORY}!A${invSheetRowNum}:L${invSheetRowNum}`, [
+        invItem.id,
+        invItem.item_name,
+        invItem.category,
+        invItem.unit_size,
+        nextUnitCost > 0 ? nextUnitCost : invItem.purchase_price,
+        invItem.selling_price,
+        stockAfter,
+        invItem.low_stock_alert,
+        invItem.roast_batch,
+        invItem.roast_date,
+        expiryDate || invItem.expiry_date,
+        now,
+      ]);
+    }
+  } else {
+    // Reassigning purchase to a different inventory item: reverse old item stock and add to new item
+    const oldInvIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === existing.item_id);
+    if (oldInvIndex !== -1) {
+      const oldInv = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[oldInvIndex]])[0];
+      const revertedStock = Math.max(0, oldInv.current_stock - existing.quantity);
+      const oldRowNum = oldInvIndex + 1;
+      await updateRow(cfg, `${TABS.INVENTORY}!A${oldRowNum}:L${oldRowNum}`, [
+        oldInv.id,
+        oldInv.item_name,
+        oldInv.category,
+        oldInv.unit_size,
+        oldInv.purchase_price,
+        oldInv.selling_price,
+        revertedStock,
+        oldInv.low_stock_alert,
+        oldInv.roast_batch,
+        oldInv.roast_date,
+        oldInv.expiry_date,
+        now,
+      ]);
+    }
+
+    const newInvIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === targetItemId);
+    if (newInvIndex === -1) {
+      throw new Error('Selected inventory item was not found.');
+    }
+    const newInv = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[newInvIndex]])[0];
+    stockAfter = newInv.current_stock + nextQty;
+    nextItemName = newInv.item_name;
+    nextCategory = newInv.category;
+    nextUnitSize = newInv.unit_size;
+
+    const newRowNum = newInvIndex + 1;
+    await updateRow(cfg, `${TABS.INVENTORY}!A${newRowNum}:L${newRowNum}`, [
+      newInv.id,
+      newInv.item_name,
+      newInv.category,
+      newInv.unit_size,
+      nextUnitCost > 0 ? nextUnitCost : newInv.purchase_price,
+      newInv.selling_price,
+      stockAfter,
+      newInv.low_stock_alert,
+      newInv.roast_batch,
+      newInv.roast_date,
+      expiryDate || newInv.expiry_date,
+      now,
+    ]);
+  }
+
+  // Synchronize linked Transactions expense row
+  const businessLine = mapCategoryToBusinessLine(nextCategory);
+  const txDescription = supplierName
+    ? `Purchase: ${nextItemName} (${nextQty}) — ${supplierName}`
+    : `Purchase: ${nextItemName} (${nextQty})`;
+  const txNotes = [`Ref: ${existing.id}`, notes].filter(Boolean).join(' · ');
+
+  let txId = existing.transaction_id;
+  if (txId) {
+    const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:P10000`);
+    const txIndex = txRows.findIndex((r, idx) => idx > 0 && str(r[0]) === txId);
+    if (txIndex !== -1) {
+      const txRowNum = txIndex + 1;
+      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:P${txRowNum}`, [
+        txId,
+        date,
+        'Expense',
+        businessLine,
+        'Inventory / Stock Purchases',
+        txDescription,
+        targetItemId,
+        nextItemName,
+        nextQty,
+        nextUnitCost,
+        nextTotal,
+        '',
+        '',
+        paymentMethod,
+        txNotes,
+        str(txRows[txIndex][15]) || existing.created_at,
+      ]);
+    } else {
+      txId = genId('TXN');
+      await appendRow(cfg, TABS.TRANSACTIONS, [
+        txId,
+        date,
+        'Expense',
+        businessLine,
+        'Inventory / Stock Purchases',
+        txDescription,
+        targetItemId,
+        nextItemName,
+        nextQty,
+        nextUnitCost,
+        nextTotal,
+        '',
+        '',
+        paymentMethod,
+        txNotes,
+        now,
+      ]);
+    }
+  } else {
+    txId = genId('TXN');
+    await appendRow(cfg, TABS.TRANSACTIONS, [
+      txId,
+      date,
+      'Expense',
+      businessLine,
+      'Inventory / Stock Purchases',
+      txDescription,
+      targetItemId,
+      nextItemName,
+      nextQty,
+      nextUnitCost,
+      nextTotal,
+      '',
+      '',
+      paymentMethod,
+      txNotes,
+      now,
+    ]);
+  }
+
+  // Synchronize linked Stock_Movements row if present
+  if (existing.stock_movement_id) {
+    const stkRows = await getTabRows(cfg, `${TABS.STOCK_MOVEMENTS}!A1:J10000`);
+    const stkIndex = stkRows.findIndex((r, idx) => idx > 0 && str(r[0]) === existing.stock_movement_id);
+    if (stkIndex !== -1) {
+      const stkRowNum = stkIndex + 1;
+      const stockNote = [
+        supplierName ? `Supplier: ${supplierName}` : 'Purchase restock',
+        notes,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      await updateRow(cfg, `${TABS.STOCK_MOVEMENTS}!A${stkRowNum}:J${stkRowNum}`, [
+        existing.stock_movement_id,
+        date,
+        targetItemId,
+        nextItemName,
+        'Purchase',
+        nextQty,
+        stockAfter,
+        existing.id,
+        stockNote,
+        str(stkRows[stkIndex][9]) || existing.created_at,
+      ]);
+    }
+  }
+
+  const updated: PurchaseRecord = {
+    id: existing.id,
+    date,
+    fy_label: fyLabel,
+    month,
+    supplier_name: supplierName,
+    item_id: targetItemId,
+    item_name: nextItemName,
+    category: nextCategory,
+    unit_size: nextUnitSize,
+    quantity: nextQty,
+    unit_cost: nextUnitCost,
+    total_amount: nextTotal,
+    expiry_date: expiryDate,
+    payment_method: paymentMethod,
+    notes,
+    transaction_id: txId,
+    stock_movement_id: existing.stock_movement_id,
+    created_at: existing.created_at,
+  };
+
+  const purSheetRowNum = purRowIndex + 1;
+  await updateRow(cfg, `${TABS.PURCHASES}!A${purSheetRowNum}:R${purSheetRowNum}`, [
+    updated.id,
+    updated.date,
+    updated.fy_label,
+    updated.month,
+    updated.supplier_name,
+    updated.item_id,
+    updated.item_name,
+    updated.category,
+    updated.unit_size,
+    updated.quantity,
+    updated.unit_cost,
+    updated.total_amount,
+    updated.expiry_date,
+    updated.payment_method,
+    updated.notes,
+    updated.transaction_id,
+    updated.stock_movement_id,
+    updated.created_at,
+  ]);
+
+  return updated;
+}
+
+export async function deletePurchase(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:R10000`);
+  const purRow = purRows.find((r, idx) => idx > 0 && str(r[0]) === id);
+  if (!purRow) {
+    throw new Error(`Purchase record ${id} was not found.`);
+  }
+  const existing = parsePurchases([TAB_HEADERS[TABS.PURCHASES], purRow])[0];
+
+  // Reverse purchased stock in Inventory
+  if (existing.item_id && existing.quantity > 0) {
+    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+    const invIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === existing.item_id);
+    if (invIndex !== -1) {
+      const invItem = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[invIndex]])[0];
+      const nextStock = Math.max(0, invItem.current_stock - existing.quantity);
+      const sheetRowNum = invIndex + 1;
+      await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+        invItem.id,
+        invItem.item_name,
+        invItem.category,
+        invItem.unit_size,
+        invItem.purchase_price,
+        invItem.selling_price,
+        nextStock,
+        invItem.low_stock_alert,
+        invItem.roast_batch,
+        invItem.roast_date,
+        invItem.expiry_date,
+        new Date().toISOString(),
+      ]);
+    }
+  }
+
+  await deleteRowById(cfg, TABS.PURCHASES, id);
+
+  if (existing.transaction_id) {
+    try {
+      await deleteRowById(cfg, TABS.TRANSACTIONS, existing.transaction_id);
+    } catch {
+      // ignore if already deleted manually
+    }
+  }
+
+  if (existing.stock_movement_id) {
+    try {
+      await deleteRowById(cfg, TABS.STOCK_MOVEMENTS, existing.stock_movement_id);
+    } catch {
+      // ignore if already deleted manually
+    }
+  }
+}
+
+export interface CreditPaymentInput {
+  date: string;
+  amount: number;
+  payment_method?: string;
+  notes?: string;
+}
+
+export async function recordCreditPayment(
+  txId: string,
+  input: CreditPaymentInput
+): Promise<{ transaction: Transaction; payment: CreditPayment }> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  const amount = num(input.amount);
+  const method = str(input.payment_method) || 'Cash';
+  const notes = str(input.notes);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Payment date must be in YYYY-MM-DD format.');
+  }
+  if (amount <= 0) {
+    throw new Error('Payment amount must be greater than zero.');
+  }
+
+  const settingsRows = await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`);
+  const settings = parseSettings(settingsRows);
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Payment date (${date}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
+  }
+
+  const rows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:V10000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === txId);
+  if (rowIndex === -1) {
+    throw new Error('Credit sale record not found.');
+  }
+
+  const existing = parseTransactions([TAB_HEADERS[TABS.TRANSACTIONS], rows[rowIndex]])[0];
+  if (
+    existing.type !== 'Income' ||
+    (existing.business_line !== 'Coffee Beans' && existing.business_line !== 'Gadgets & Machines')
+  ) {
+    throw new Error(
+      'Credit payments can only be recorded against Coffee Beans or Gadgets & Machines sales.'
+    );
+  }
+
+  const currentDue = existing.due_amount ?? 0;
+  if (currentDue <= 0) {
+    throw new Error('This sale has no remaining due balance.');
+  }
+  if (amount > currentDue + 0.001) {
+    throw new Error(`Payment (${amount}) cannot exceed remaining due (${currentDue}).`);
+  }
+
+  const applied = Math.min(currentDue, Number(amount.toFixed(2)));
+  const nextDue = Math.max(0, Number((currentDue - applied).toFixed(2)));
+  const nextPaid = Number((existing.amount - nextDue).toFixed(2));
+  const nextStatus: CreditStatus = nextDue === 0 ? 'Paid' : 'Partial';
+  const fyLabel = existing.fy_label || settings.fy_label;
+
+  const updatedTx: Transaction = {
+    ...existing,
+    paid_amount: nextPaid,
+    due_amount: nextDue,
+    payment_status: nextStatus,
+    fy_label: fyLabel,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.TRANSACTIONS}!A${sheetRowNum}:V${sheetRowNum}`, [
+    updatedTx.id,
+    updatedTx.date,
+    updatedTx.type,
+    updatedTx.business_line,
+    updatedTx.category,
+    updatedTx.description,
+    updatedTx.item_id,
+    updatedTx.item_name,
+    updatedTx.quantity,
+    updatedTx.unit_price,
+    updatedTx.amount,
+    updatedTx.student_name,
+    updatedTx.course_name,
+    updatedTx.payment_method,
+    updatedTx.notes,
+    updatedTx.created_at,
+    updatedTx.party_name || '',
+    updatedTx.party_phone || '',
+    updatedTx.payment_status || 'Paid',
+    updatedTx.paid_amount ?? updatedTx.amount,
+    updatedTx.due_amount ?? 0,
+    updatedTx.fy_label || fyLabel,
+  ]);
+
+  const now = new Date().toISOString();
+  const payment: CreditPayment = {
+    id: genId('CRD'),
+    date,
+    fy_label: fyLabel,
+    transaction_id: updatedTx.id,
+    party_name: updatedTx.party_name || 'Customer',
+    party_phone: updatedTx.party_phone || '',
+    business_line: updatedTx.business_line as 'Coffee Beans' | 'Gadgets & Machines',
+    item_name: updatedTx.item_name || updatedTx.description,
+    amount_paid: applied,
+    due_after: nextDue,
+    payment_method: method,
+    notes,
+    created_at: now,
+  };
+
+  await appendRow(cfg, TABS.CREDIT_PAYMENTS, [
+    payment.id,
+    payment.date,
+    payment.fy_label,
+    payment.transaction_id,
+    payment.party_name,
+    payment.party_phone,
+    payment.business_line,
+    payment.item_name,
+    payment.amount_paid,
+    payment.due_after,
+    payment.payment_method,
+    payment.notes,
+    payment.created_at,
+  ]);
+
+  return { transaction: updatedTx, payment };
+}
+
+export interface PartyCreditPaymentInput {
+  party_name: string;
+  date: string;
+  amount: number;
+  payment_method?: string;
+  notes?: string;
+}
+
+export async function recordPartyCreditPayment(
+  input: PartyCreditPaymentInput
+): Promise<{ payments: CreditPayment[] }> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const partyKey = str(input.party_name).toLowerCase();
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  const amount = num(input.amount);
+  const method = str(input.payment_method) || 'Cash';
+  const notes = str(input.notes);
+
+  if (!partyKey) {
+    throw new Error('Party / Customer Name is required.');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Payment date must be in YYYY-MM-DD format.');
+  }
+  if (amount <= 0) {
+    throw new Error('Payment amount must be greater than zero.');
+  }
+
+  const settingsRows = await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`);
+  const settings = parseSettings(settingsRows);
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Payment date (${date}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
+  }
+
+  const rows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:V10000`);
+  const allTx = parseTransactions(rows);
+  const rowIndexById = new Map<string, number>();
+  rows.forEach((r, idx) => {
+    if (idx > 0 && str(r[0])) {
+      rowIndexById.set(str(r[0]), idx);
+    }
+  });
+
+  const openInvoices = allTx
+    .filter(
+      (tx) =>
+        tx.type === 'Income' &&
+        (tx.business_line === 'Coffee Beans' || tx.business_line === 'Gadgets & Machines') &&
+        (tx.due_amount ?? 0) > 0 &&
+        str(tx.party_name).toLowerCase() === partyKey
+    )
+    .sort((a, b) => {
+      const cmp = a.date.localeCompare(b.date);
+      return cmp !== 0 ? cmp : a.created_at.localeCompare(b.created_at);
+    });
+
+  if (openInvoices.length === 0) {
+    throw new Error(`No open credit invoices found for ${str(input.party_name)}.`);
+  }
+
+  const totalPartyDue = Number(
+    openInvoices.reduce((sum, tx) => sum + (tx.due_amount ?? 0), 0).toFixed(2)
+  );
+  if (amount > totalPartyDue + 0.001) {
+    throw new Error(
+      `Payment (${amount}) cannot exceed total remaining due (${totalPartyDue}) for ${str(input.party_name)}.`
+    );
+  }
+
+  let remaining = Number(amount.toFixed(2));
+  const payments: CreditPayment[] = [];
+  const now = new Date().toISOString();
+
+  for (const inv of openInvoices) {
+    if (remaining <= 0) break;
+    const invDue = inv.due_amount ?? 0;
+    const applied = Math.min(remaining, invDue);
+    if (applied <= 0) continue;
+
+    const nextDue = Math.max(0, Number((invDue - applied).toFixed(2)));
+    const nextPaid = Number((inv.amount - nextDue).toFixed(2));
+    const nextStatus: CreditStatus = nextDue === 0 ? 'Paid' : 'Partial';
+    const fyLabel = inv.fy_label || settings.fy_label;
+
+    const rowIndex = rowIndexById.get(inv.id);
+    if (rowIndex === undefined) continue;
+    const sheetRowNum = rowIndex + 1;
+
+    await updateRow(cfg, `${TABS.TRANSACTIONS}!A${sheetRowNum}:V${sheetRowNum}`, [
+      inv.id,
+      inv.date,
+      inv.type,
+      inv.business_line,
+      inv.category,
+      inv.description,
+      inv.item_id,
+      inv.item_name,
+      inv.quantity,
+      inv.unit_price,
+      inv.amount,
+      inv.student_name,
+      inv.course_name,
+      inv.payment_method,
+      inv.notes,
+      inv.created_at,
+      inv.party_name || '',
+      inv.party_phone || '',
+      nextStatus,
+      nextPaid,
+      nextDue,
+      fyLabel,
+    ]);
+
+    const payment: CreditPayment = {
+      id: genId('CRD'),
+      date,
+      fy_label: fyLabel,
+      transaction_id: inv.id,
+      party_name: inv.party_name || str(input.party_name),
+      party_phone: inv.party_phone || '',
+      business_line: inv.business_line as 'Coffee Beans' | 'Gadgets & Machines',
+      item_name: inv.item_name || inv.description,
+      amount_paid: applied,
+      due_after: nextDue,
+      payment_method: method,
+      notes,
+      created_at: now,
+    };
+
+    await appendRow(cfg, TABS.CREDIT_PAYMENTS, [
+      payment.id,
+      payment.date,
+      payment.fy_label,
+      payment.transaction_id,
+      payment.party_name,
+      payment.party_phone,
+      payment.business_line,
+      payment.item_name,
+      payment.amount_paid,
+      payment.due_after,
+      payment.payment_method,
+      payment.notes,
+      payment.created_at,
+    ]);
+
+    payments.push(payment);
+    remaining = Number((remaining - applied).toFixed(2));
+  }
+
+  return { payments };
+}
+
+export interface SaveCherryBatchInput {
+  date: string;
+  fy_label?: string;
+  batch_name: string;
+  supplier_name?: string;
+  process_method?: string;
+  stage?: CherryStage;
+  cherry_weight_kg: number;
+  green_output_kg?: number;
+  roasted_weight_sent_kg?: number;
+  roasted_output_kg?: number;
+  cherry_cost?: number;
+  processing_cost?: number;
+  drying_hulling_cost?: number;
+  roasting_rate_per_kg?: number;
+  roasting_fee?: number;
+  packaging_cost?: number;
+  bag_weight_g?: number;
+  target_selling_price?: number;
+  payment_method?: string;
+  notes?: string;
+  sync_expense?: boolean;
+  include_cherry_cost?: boolean;
+  purchase_id?: string;
+}
+
+function computeCherryMetrics(input: SaveCherryBatchInput) {
+  const cherryWeightKg = Math.max(0, num(input.cherry_weight_kg));
+  const greenOutputKg = Math.max(0, num(input.green_output_kg));
+  const roastedWeightSentKg = Math.max(0, num(input.roasted_weight_sent_kg));
+  const roastedOutputKg = Math.max(0, num(input.roasted_output_kg));
+
+  const cherryCost = Math.max(0, num(input.cherry_cost));
+  const processingCost = Math.max(0, num(input.processing_cost));
+  const dryingHullingCost = Math.max(0, num(input.drying_hulling_cost));
+  const roastingRatePerKg =
+    input.roasting_rate_per_kg !== undefined ? Math.max(0, num(input.roasting_rate_per_kg)) : 100;
+  const roastingFee = Math.max(0, num(input.roasting_fee));
+  const packagingCost = Math.max(0, num(input.packaging_cost));
+
+  const totalCost = Number(
+    (cherryCost + processingCost + dryingHullingCost + roastingFee + packagingCost).toFixed(2)
+  );
+  const activeWeightKg =
+    roastedOutputKg > 0
+      ? roastedOutputKg
+      : greenOutputKg > 0
+      ? greenOutputKg
+      : cherryWeightKg;
+  const costPerKg =
+    activeWeightKg > 0 ? Number((totalCost / activeWeightKg).toFixed(2)) : 0;
+  const bagWeightG = Math.max(1, num(input.bag_weight_g || 250));
+  const costPerBag = Number(((costPerKg * bagWeightG) / 1000).toFixed(2));
+  const targetSellingPrice = Math.max(0, num(input.target_selling_price));
+
+  const autoStage: CherryStage =
+    roastedOutputKg > 0
+      ? 'Roasted/Completed'
+      : greenOutputKg > 0
+      ? 'Parchment/Green Ready'
+      : 'Fresh Cherry';
+  const stage: CherryStage = input.stage ? normalizeCherryStage(input.stage) : autoStage;
+
+  return {
+    cherryWeightKg,
+    greenOutputKg,
+    roastedWeightSentKg,
+    roastedOutputKg,
+    cherryCost,
+    processingCost,
+    dryingHullingCost,
+    roastingRatePerKg,
+    roastingFee,
+    packagingCost,
+    totalCost,
+    activeWeightKg,
+    costPerKg,
+    bagWeightG,
+    costPerBag,
+    targetSellingPrice,
+    stage,
+  };
+}
+
+interface CherryExpenseSyncParams {
+  cfg: EnvConfig;
+  batchId: string;
+  existingTxIdStr: string;
+  date: string;
+  fyLabel: string;
+  batchName: string;
+  supplierName: string;
+  processMethod: string;
+  paymentMethod: string;
+  notes: string;
+  purchaseId: string;
+  syncExpense: boolean;
+  includeCherryCost: boolean;
+  createdAtFallback: string;
+  metrics: ReturnType<typeof computeCherryMetrics>;
+}
+
+async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Promise<string> {
+  const {
+    cfg,
+    batchId,
+    existingTxIdStr,
+    date,
+    fyLabel,
+    batchName,
+    supplierName,
+    processMethod,
+    paymentMethod,
+    notes,
+    purchaseId,
+    syncExpense,
+    includeCherryCost,
+    createdAtFallback,
+    metrics,
+  } = params;
+
+  const storedIds = new Set(
+    existingTxIdStr
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const refToken = `Ref: ${batchId}`;
+
+  const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:V10000`);
+  const matchedRows: Array<{
+    rowIndex: number;
+    id: string;
+    notes: string;
+    createdAt: string;
+  }> = [];
+
+  for (let i = 1; i < txRows.length; i++) {
+    const r = txRows[i];
+    const id = str(r[0]);
+    const rowNotes = str(r[14]);
+    const hasBatchRef = rowNotes
+      .split(' · ')
+      .some((part) => part.trim() === refToken);
+    if (storedIds.has(id) || hasBatchRef) {
+      matchedRows.push({
+        rowIndex: i,
+        id,
+        notes: rowNotes,
+        createdAt: str(r[15]) || createdAtFallback,
+      });
+    }
+  }
+
+  const desiredComponents: Array<{
+    key: string;
+    label: string;
+    amount: number;
+    qty: number;
+  }> = [];
+
+  if (syncExpense) {
+    if (metrics.processingCost > 0) {
+      desiredComponents.push({
+        key: 'processing',
+        label: 'Processing & Depulping Cost',
+        amount: metrics.processingCost,
+        qty: metrics.cherryWeightKg > 0 ? metrics.cherryWeightKg : metrics.activeWeightKg || 1,
+      });
+    }
+    if (metrics.dryingHullingCost > 0) {
+      desiredComponents.push({
+        key: 'drying_hulling',
+        label: 'Drying & Hulling Cost',
+        amount: metrics.dryingHullingCost,
+        qty: metrics.greenOutputKg > 0 ? metrics.greenOutputKg : metrics.activeWeightKg || 1,
+      });
+    }
+    if (metrics.packagingCost > 0) {
+      desiredComponents.push({
+        key: 'packaging',
+        label: 'Packaging (Bags/Labels) Cost',
+        amount: metrics.packagingCost,
+        qty: metrics.activeWeightKg || 1,
+      });
+    }
+    if (metrics.roastingFee > 0) {
+      desiredComponents.push({
+        key: 'roasting',
+        label: 'Total Outsourced Roasting Fee',
+        amount: metrics.roastingFee,
+        qty:
+          metrics.roastedWeightSentKg > 0
+            ? metrics.roastedWeightSentKg
+            : metrics.roastedOutputKg > 0
+            ? metrics.roastedOutputKg
+            : metrics.activeWeightKg || 1,
+      });
+    }
+    // Never re-log Fresh Red Cherry Purchase Cost when linked to an existing Purchase entry
+    if (!purchaseId && includeCherryCost && metrics.cherryCost > 0) {
+      desiredComponents.push({
+        key: 'cherry',
+        label: 'Fresh Red Cherry Cost',
+        amount: metrics.cherryCost,
+        qty: metrics.cherryWeightKg > 0 ? metrics.cherryWeightKg : metrics.activeWeightKg || 1,
+      });
+    }
+  }
+
+  const claimedIndices = new Set<number>();
+  const activeTxIds: string[] = [];
+  const monthLabel = date.slice(0, 7);
+
+  for (const comp of desiredComponents) {
+    let existingMatch = matchedRows.find(
+      (m) => !claimedIndices.has(m.rowIndex) && m.notes.includes(`Cost: ${comp.key}`)
+    );
+    if (!existingMatch) {
+      existingMatch = matchedRows.find((m) => !claimedIndices.has(m.rowIndex));
+    }
+
+    const desc = supplierName
+      ? `${comp.label}: ${batchName} (${processMethod}) — ${supplierName}`
+      : `${comp.label}: ${batchName} (${processMethod})`;
+
+    const txNotes = [
+      refToken,
+      `Cost: ${comp.key}`,
+      `Lot: ${batchName}`,
+      `FY: ${fyLabel}`,
+      `Month: ${monthLabel}`,
+      purchaseId ? `Purchase: ${purchaseId}` : '',
+      notes,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const unitExpense = comp.qty > 0 ? Number((comp.amount / comp.qty).toFixed(2)) : comp.amount;
+
+    if (existingMatch) {
+      claimedIndices.add(existingMatch.rowIndex);
+      const txRowNum = existingMatch.rowIndex + 1;
+      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:V${txRowNum}`, [
+        existingMatch.id,
+        date,
+        'Expense',
+        'Coffee Beans',
+        'Red Cherry Expenses',
+        desc,
+        '',
+        batchName,
+        comp.qty,
+        unitExpense,
+        comp.amount,
+        '',
+        '',
+        paymentMethod,
+        txNotes,
+        existingMatch.createdAt,
+        '',
+        '',
+        'Paid',
+        comp.amount,
+        0,
+        fyLabel,
+      ]);
+      activeTxIds.push(existingMatch.id);
+    } else {
+      const newTxId = genId('TXN');
+      await appendRow(cfg, TABS.TRANSACTIONS, [
+        newTxId,
+        date,
+        'Expense',
+        'Coffee Beans',
+        'Red Cherry Expenses',
+        desc,
+        '',
+        batchName,
+        comp.qty,
+        unitExpense,
+        comp.amount,
+        '',
+        '',
+        paymentMethod,
+        txNotes,
+        createdAtFallback,
+        '',
+        '',
+        'Paid',
+        comp.amount,
+        0,
+        fyLabel,
+      ]);
+      activeTxIds.push(newTxId);
+    }
+  }
+
+  const indicesToDelete = matchedRows
+    .filter((m) => !claimedIndices.has(m.rowIndex))
+    .map((m) => m.rowIndex);
+  if (indicesToDelete.length > 0) {
+    await deleteRowsByIndices(cfg, TABS.TRANSACTIONS, indicesToDelete);
+  }
+
+  return activeTxIds.join(',');
+}
+
+export async function createCherryBatch(input: SaveCherryBatchInput): Promise<CherryBatch> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Batch date must be in YYYY-MM-DD format.');
+  }
+  const settings = parseSettings(await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`));
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Batch date (${date}) must fall within ${settings.fy_label} (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
+  }
+
+  const batchName = str(input.batch_name);
+  if (!batchName) {
+    throw new Error('Batch / Lot name is required.');
+  }
+
+  const m = computeCherryMetrics(input);
+  if (m.cherryWeightKg <= 0 && m.greenOutputKg <= 0 && m.roastedOutputKg <= 0) {
+    throw new Error('Enter at least one weight (Fresh Cherry, Green Output, or Roasted Output).');
+  }
+
+  const batchId = genId('CHY');
+  const fyLabel = str(input.fy_label) || settings.fy_label;
+  const supplierName = str(input.supplier_name);
+  const processMethod = str(input.process_method) || 'Natural';
+  const paymentMethod = str(input.payment_method) || 'Cash';
+  const notes = str(input.notes);
+  const purchaseId = str(input.purchase_id);
+  const now = new Date().toISOString();
+
+  const syncExpense = input.sync_expense !== false;
+  const includeCherryCost = Boolean(input.include_cherry_cost) && !purchaseId;
+
+  const txId = await syncRedCherryBatchExpenses({
+    cfg,
+    batchId,
+    existingTxIdStr: '',
+    date,
+    fyLabel,
+    batchName,
+    supplierName,
+    processMethod,
+    paymentMethod,
+    notes,
+    purchaseId,
+    syncExpense,
+    includeCherryCost,
+    createdAtFallback: now,
+    metrics: m,
+  });
+
+  const batch: CherryBatch = {
+    id: batchId,
+    date,
+    fy_label: fyLabel,
+    batch_name: batchName,
+    supplier_name: supplierName,
+    process_method: processMethod,
+    stage: m.stage,
+    cherry_weight_kg: m.cherryWeightKg,
+    green_output_kg: m.greenOutputKg,
+    roasted_weight_sent_kg: m.roastedWeightSentKg,
+    roasted_output_kg: m.roastedOutputKg,
+    cherry_cost: m.cherryCost,
+    processing_cost: m.processingCost,
+    drying_hulling_cost: m.dryingHullingCost,
+    roasting_rate_per_kg: m.roastingRatePerKg,
+    roasting_fee: m.roastingFee,
+    packaging_cost: m.packagingCost,
+    total_cost: m.totalCost,
+    active_weight_kg: m.activeWeightKg,
+    cost_per_kg: m.costPerKg,
+    bag_weight_g: m.bagWeightG,
+    cost_per_bag: m.costPerBag,
+    target_selling_price: m.targetSellingPrice,
+    notes,
+    transaction_id: txId,
+    purchase_id: purchaseId,
+    created_at: now,
+  };
+
+  await appendRow(cfg, TABS.CHERRY_BATCHES, [
+    batch.id,
+    batch.date,
+    batch.fy_label,
+    batch.batch_name,
+    batch.supplier_name,
+    batch.process_method,
+    batch.stage,
+    batch.cherry_weight_kg,
+    batch.green_output_kg,
+    batch.roasted_weight_sent_kg,
+    batch.roasted_output_kg,
+    batch.cherry_cost,
+    batch.processing_cost,
+    batch.drying_hulling_cost,
+    batch.roasting_rate_per_kg,
+    batch.roasting_fee,
+    batch.packaging_cost,
+    batch.total_cost,
+    batch.active_weight_kg,
+    batch.cost_per_kg,
+    batch.bag_weight_g,
+    batch.cost_per_bag,
+    batch.target_selling_price,
+    batch.notes,
+    batch.transaction_id,
+    batch.created_at,
+    batch.purchase_id || '',
+  ]);
+
+  return batch;
+}
+
+export async function updateCherryBatch(
+  id: string,
+  input: SaveCherryBatchInput
+): Promise<CherryBatch> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AA5000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (rowIndex === -1) {
+    throw new Error('Red Cherry batch not found.');
+  }
+  const existing = parseCherryBatches([TAB_HEADERS[TABS.CHERRY_BATCHES], rows[rowIndex]])[0];
+
+  const date = str(input.date) || existing.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Batch date must be in YYYY-MM-DD format.');
+  }
+  const settings = parseSettings(await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`));
+  const fyLabel = str(input.fy_label) || existing.fy_label || settings.fy_label;
+  const batchName = str(input.batch_name) || existing.batch_name;
+  const supplierName =
+    input.supplier_name !== undefined ? str(input.supplier_name) : existing.supplier_name;
+  const processMethod = str(input.process_method) || existing.process_method || 'Natural';
+  const paymentMethod = str(input.payment_method) || 'Cash';
+  const notes = input.notes !== undefined ? str(input.notes) : existing.notes;
+  const purchaseId =
+    input.purchase_id !== undefined ? str(input.purchase_id) : existing.purchase_id || '';
+  const m = computeCherryMetrics({ ...input, batch_name: batchName, date });
+
+  if (m.cherryWeightKg <= 0 && m.greenOutputKg <= 0 && m.roastedOutputKg <= 0) {
+    throw new Error('Enter at least one weight (Fresh Cherry, Green Output, or Roasted Output).');
+  }
+
+  const now = new Date().toISOString();
+  const syncExpense = input.sync_expense !== false;
+  const includeCherryCost = Boolean(input.include_cherry_cost) && !purchaseId;
+
+  const txId = await syncRedCherryBatchExpenses({
+    cfg,
+    batchId: existing.id,
+    existingTxIdStr: existing.transaction_id,
+    date,
+    fyLabel,
+    batchName,
+    supplierName,
+    processMethod,
+    paymentMethod,
+    notes,
+    purchaseId,
+    syncExpense,
+    includeCherryCost,
+    createdAtFallback: existing.created_at || now,
+    metrics: m,
+  });
+
+  const updated: CherryBatch = {
+    id: existing.id,
+    date,
+    fy_label: fyLabel,
+    batch_name: batchName,
+    supplier_name: supplierName,
+    process_method: processMethod,
+    stage: m.stage,
+    cherry_weight_kg: m.cherryWeightKg,
+    green_output_kg: m.greenOutputKg,
+    roasted_weight_sent_kg: m.roastedWeightSentKg,
+    roasted_output_kg: m.roastedOutputKg,
+    cherry_cost: m.cherryCost,
+    processing_cost: m.processingCost,
+    drying_hulling_cost: m.dryingHullingCost,
+    roasting_rate_per_kg: m.roastingRatePerKg,
+    roasting_fee: m.roastingFee,
+    packaging_cost: m.packagingCost,
+    total_cost: m.totalCost,
+    active_weight_kg: m.activeWeightKg,
+    cost_per_kg: m.costPerKg,
+    bag_weight_g: m.bagWeightG,
+    cost_per_bag: m.costPerBag,
+    target_selling_price: m.targetSellingPrice,
+    notes,
+    transaction_id: txId,
+    purchase_id: purchaseId,
+    created_at: existing.created_at,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.CHERRY_BATCHES}!A${sheetRowNum}:AA${sheetRowNum}`, [
+    updated.id,
+    updated.date,
+    updated.fy_label,
+    updated.batch_name,
+    updated.supplier_name,
+    updated.process_method,
+    updated.stage,
+    updated.cherry_weight_kg,
+    updated.green_output_kg,
+    updated.roasted_weight_sent_kg,
+    updated.roasted_output_kg,
+    updated.cherry_cost,
+    updated.processing_cost,
+    updated.drying_hulling_cost,
+    updated.roasting_rate_per_kg,
+    updated.roasting_fee,
+    updated.packaging_cost,
+    updated.total_cost,
+    updated.active_weight_kg,
+    updated.cost_per_kg,
+    updated.bag_weight_g,
+    updated.cost_per_bag,
+    updated.target_selling_price,
+    updated.notes,
+    updated.transaction_id,
+    updated.created_at,
+    updated.purchase_id || '',
+  ]);
+
+  return updated;
+}
+
+export async function deleteCherryBatch(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AA5000`);
+  const row = rows.find((r, idx) => idx > 0 && str(r[0]) === id);
+  if (!row) {
+    throw new Error(`Red Cherry batch ${id} not found.`);
+  }
+  const txIdStr = str(row[24]);
+  const storedIds = new Set(
+    txIdStr
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const refToken = `Ref: ${id}`;
+
+  await deleteRowById(cfg, TABS.CHERRY_BATCHES, id);
+
+  const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:O10000`);
+  const txIndices: number[] = [];
+  for (let i = 1; i < txRows.length; i++) {
+    const r = txRows[i];
+    const txId = str(r[0]);
+    const rowNotes = str(r[14]);
+    const hasBatchRef = rowNotes
+      .split(' · ')
+      .some((part) => part.trim() === refToken);
+    if (storedIds.has(txId) || hasBatchRef) {
+      txIndices.push(i);
+    }
+  }
+  if (txIndices.length > 0) {
+    await deleteRowsByIndices(cfg, TABS.TRANSACTIONS, txIndices);
+  }
+}
+
+export interface PushCogsToInventoryInput {
+  inventory_item_id?: string;
+  item_name?: string;
+  unit_size?: string;
+  purchase_price: number;
+  selling_price?: number;
+  add_stock_units?: number;
+  low_stock_alert?: number;
+  roast_batch?: string;
+  roast_date?: string;
+  notes?: string;
+  purchase_id?: string;
+  cherry_weight_used_kg?: number;
+}
+
+export async function pushCogsToInventory(
+  input: PushCogsToInventoryInput
+): Promise<InventoryItem> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const purchasePrice = Math.max(0, num(input.purchase_price));
+  const sellingPrice = input.selling_price !== undefined ? Math.max(0, num(input.selling_price)) : undefined;
+  const addUnits = Math.max(0, num(input.add_stock_units));
+  const date = str(input.roast_date) || new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const targetId = str(input.inventory_item_id);
+
+  if (targetId) {
+    const rowIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === targetId);
+    if (rowIndex === -1) {
+      throw new Error('Selected Coffee Beans inventory item was not found.');
+    }
+    const existing = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[rowIndex]])[0];
+    const nextStock = Number((existing.current_stock + addUnits).toFixed(2));
+
+    const updated: InventoryItem = {
+      ...existing,
+      unit_size: str(input.unit_size) || existing.unit_size,
+      purchase_price: purchasePrice,
+      selling_price:
+        sellingPrice !== undefined && sellingPrice > 0 ? sellingPrice : existing.selling_price,
+      current_stock: nextStock,
+      roast_batch: str(input.roast_batch) || existing.roast_batch,
+      roast_date: str(input.roast_date) || existing.roast_date,
+      updated_at: now,
+    };
+
+    const sheetRowNum = rowIndex + 1;
+    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+      updated.id,
+      updated.item_name,
+      updated.category,
+      updated.unit_size,
+      updated.purchase_price,
+      updated.selling_price,
+      updated.current_stock,
+      updated.low_stock_alert,
+      updated.roast_batch,
+      updated.roast_date,
+      updated.expiry_date,
+      updated.updated_at,
+    ]);
+
+    const purchaseId = str(input.purchase_id);
+    const cherryUsedKg = Math.max(0, num(input.cherry_weight_used_kg));
+    const purchaseTag =
+      purchaseId && cherryUsedKg > 0
+        ? `[Purchase: ${purchaseId} | CherryUsed: ${cherryUsedKg} kg]`
+        : '';
+
+    if (addUnits > 0 || purchaseTag) {
+      const movementNotes = [
+        str(input.notes) || 'Stocked via Red Cherry COGS Calculator (no duplicate expense)',
+        purchaseTag,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      await appendRow(cfg, TABS.STOCK_MOVEMENTS, [
+        genId('STK'),
+        date,
+        updated.id,
+        updated.item_name,
+        'Adjustment',
+        addUnits,
+        updated.current_stock,
+        updated.roast_batch || purchaseId || updated.id,
+        movementNotes,
+        now,
+      ]);
+    }
+
+    return updated;
+  }
+
+  const itemName = str(input.item_name);
+  if (!itemName) {
+    throw new Error('Item name is required when creating a new Coffee Beans SKU.');
+  }
+
+  const created: InventoryItem = {
+    id: genId('INV'),
+    item_name: itemName,
+    category: 'Coffee Beans',
+    unit_size: str(input.unit_size) || '250g bag',
+    purchase_price: purchasePrice,
+    selling_price: sellingPrice ?? 0,
+    current_stock: addUnits,
+    low_stock_alert: Math.max(0, num(input.low_stock_alert ?? 5)),
+    roast_batch: str(input.roast_batch),
+    roast_date: str(input.roast_date),
+    expiry_date: '',
+    updated_at: now,
+  };
+
+  await appendRow(cfg, TABS.INVENTORY, [
+    created.id,
+    created.item_name,
+    created.category,
+    created.unit_size,
+    created.purchase_price,
+    created.selling_price,
+    created.current_stock,
+    created.low_stock_alert,
+    created.roast_batch,
+    created.roast_date,
+    created.expiry_date,
+    created.updated_at,
+  ]);
+
+  const purchaseId = str(input.purchase_id);
+  const cherryUsedKg = Math.max(0, num(input.cherry_weight_used_kg));
+  const purchaseTag =
+    purchaseId && cherryUsedKg > 0
+      ? `[Purchase: ${purchaseId} | CherryUsed: ${cherryUsedKg} kg]`
+      : '';
+
+  if (addUnits > 0 || purchaseTag) {
+    const movementNotes = [
+      str(input.notes) || 'Created via Red Cherry COGS Calculator (no duplicate expense)',
+      purchaseTag,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    await appendRow(cfg, TABS.STOCK_MOVEMENTS, [
+      genId('STK'),
+      date,
+      created.id,
+      created.item_name,
+      'Adjustment',
+      addUnits,
+      created.current_stock,
+      created.roast_batch || purchaseId || created.id,
+      movementNotes,
+      now,
+    ]);
+  }
+
+  return created;
 }

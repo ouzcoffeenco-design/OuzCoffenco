@@ -2,19 +2,16 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
-  BookOpen,
   Download,
   Plus,
   Search,
   Trash2,
 } from 'lucide-react';
 import {
-  createEnrollmentApi,
   createTransactionApi,
   deleteTransactionApi,
-  recordEnrollmentPaymentApi,
 } from '../api.ts';
-import type { BusinessLine, PaymentMethod, WorkspaceData } from '../types.ts';
+import type { BusinessLine, CreditStatus, PaymentMethod, WorkspaceData } from '../types.ts';
 import {
   downloadCsv,
   formatCurrency,
@@ -32,12 +29,19 @@ interface SalesExpensesViewProps {
 }
 
 const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'QR / eSewa / Khalti', 'Bank Transfer', 'Card'];
-const GENERAL_EXPENSE_CATEGORIES = ['Inventory Purchase', 'Rent', 'Salaries', 'Utilities', 'Misc'];
+const GENERAL_EXPENSE_CATEGORIES = [
+  'Red Cherry Expenses',
+  'Rent',
+  'Utilities',
+  'Salaries',
+  'Inventory / Stock Purchases',
+  'Misc',
+];
 const INSTITUTE_EXPENSE_CATEGORIES = [
   'Training Milk & Beans',
   'Trainer / Instructor Pay',
   'Certificates & Manuals',
-  'Inventory Purchase',
+  'Inventory / Stock Purchases',
   'Rent',
   'Utilities',
   'Misc',
@@ -48,7 +52,7 @@ export function SalesExpensesView({
   initialMode = 'sale',
   onRefresh,
 }: SalesExpensesViewProps) {
-  const { settings, inventory, transactions, enrollments, status } = data;
+  const { settings, inventory, transactions, status } = data;
   const currency = settings.currency || 'NPR';
 
   const [entryMode, setEntryMode] = useState<SalesQuickMode>(initialMode);
@@ -69,28 +73,15 @@ export function SalesExpensesView({
   const [saleUnitPrice, setSaleUnitPrice] = useState('');
   const [saleDescription, setSaleDescription] = useState('');
   const [saleMethod, setSaleMethod] = useState<PaymentMethod>('Cash');
+  const [salePaymentMode, setSalePaymentMode] = useState<'full' | 'partial' | 'credit'>('full');
+  const [salePaidNow, setSalePaidNow] = useState('');
+  const [salePartyName, setSalePartyName] = useState('');
+  const [salePartyPhone, setSalePartyPhone] = useState('');
   const [saleNotes, setSaleNotes] = useState('');
-
-  // Enrollment / Student Fee State
-  const [enrollSubMode, setEnrollSubMode] = useState<'new' | 'installment'>('new');
-  const [enrollDate, setEnrollDate] = useState(getTodayIso());
-  const [studentName, setStudentName] = useState('');
-  const [studentPhone, setStudentPhone] = useState('');
-  const [courseName, setCourseName] = useState('Basic Barista Training');
-  const [totalFee, setTotalFee] = useState('');
-  const [paidAmount, setPaidAmount] = useState('');
-  const [enrollMethod, setEnrollMethod] = useState<PaymentMethod>('Cash');
-  const [enrollNotes, setEnrollNotes] = useState('');
-
-  const [selectedEnrollmentId, setSelectedEnrollmentId] = useState('');
-  const [installmentDate, setInstallmentDate] = useState(getTodayIso());
-  const [installmentAmount, setInstallmentAmount] = useState('');
-  const [installmentMethod, setInstallmentMethod] = useState<PaymentMethod>('Cash');
-  const [installmentNotes, setInstallmentNotes] = useState('');
 
   // Expense Form State
   const [expDate, setExpDate] = useState(getTodayIso());
-  const [expCategory, setExpCategory] = useState('Inventory Purchase');
+  const [expCategory, setExpCategory] = useState('Rent');
   const [expBusinessLine, setExpBusinessLine] = useState<BusinessLine>('General Operations');
   const [expItemId, setExpItemId] = useState('');
   const [expQuantity, setExpQuantity] = useState('1');
@@ -104,8 +95,17 @@ export function SalesExpensesView({
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'All' | 'Income' | 'Expense'>('All');
   const [lineFilter, setLineFilter] = useState<string>('All');
+  const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [monthFilter, setMonthFilter] = useState<string>('All');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const availableCategories = Array.from(
+    new Set([
+      'Red Cherry Expenses',
+      ...GENERAL_EXPENSE_CATEGORIES,
+      ...transactions.map((tx) => tx.category).filter(Boolean),
+    ])
+  );
 
   const fyMonths = getFyMonths(settings.fy_start_date, settings.fy_end_date);
 
@@ -118,11 +118,38 @@ export function SalesExpensesView({
   const selectedSaleItem = inventory.find((i) => i.id === saleItemId);
   const computedSaleTotal =
     (Number(saleQuantity) || 0) * (Number(saleUnitPrice) || 0);
+  const totalSaleAmount = saleItemId ? computedSaleTotal : Number(saleUnitPrice) || 0;
+  const isCreditEligibleSale =
+    saleBusinessLine === 'Coffee Beans' || saleBusinessLine === 'Gadgets & Machines';
+
+  const effectivePaidNow = !isCreditEligibleSale || salePaymentMode === 'full'
+    ? totalSaleAmount
+    : salePaymentMode === 'credit'
+    ? 0
+    : Math.max(0, Number(salePaidNow) || 0);
+  const computedRemainingDue = Math.max(
+    0,
+    Number((totalSaleAmount - effectivePaidNow).toFixed(2))
+  );
+
+  // Known parties from past Coffee Beans / Gadgets & Machines sales for quick autocomplete
+  const knownPartyPhoneMap = new Map<string, string>();
+  for (const tx of transactions) {
+    if (
+      tx.type === 'Income' &&
+      (tx.business_line === 'Coffee Beans' || tx.business_line === 'Gadgets & Machines') &&
+      tx.party_name
+    ) {
+      if (!knownPartyPhoneMap.has(tx.party_name) && tx.party_phone) {
+        knownPartyPhoneMap.set(tx.party_name, tx.party_phone);
+      } else if (!knownPartyPhoneMap.has(tx.party_name)) {
+        knownPartyPhoneMap.set(tx.party_name, '');
+      }
+    }
+  }
+  const knownParties = Array.from(knownPartyPhoneMap.keys()).sort((a, b) => a.localeCompare(b));
 
   const selectedExpItem = inventory.find((i) => i.id === expItemId);
-
-  const openEnrollments = enrollments.filter((e) => e.balance_due > 0);
-  const selectedEnrollment = enrollments.find((e) => e.id === selectedEnrollmentId);
 
   function handleSelectSaleItem(id: string) {
     setSaleItemId(id);
@@ -161,6 +188,35 @@ export function SalesExpensesView({
       return;
     }
 
+    let paidAmount = total;
+    let dueAmount = 0;
+    let paymentStatus: CreditStatus = 'Paid';
+
+    if (isCreditEligibleSale) {
+      if (salePaymentMode === 'credit') {
+        paidAmount = 0;
+      } else if (salePaymentMode === 'partial') {
+        paidAmount = Number(salePaidNow);
+        if (!Number.isFinite(paidAmount) || paidAmount < 0 || paidAmount > total) {
+          setFeedback({
+            type: 'error',
+            text: 'Amount paid now must be between 0 and the total sale amount.',
+          });
+          return;
+        }
+      }
+      dueAmount = Math.max(0, Number((total - paidAmount).toFixed(2)));
+      paymentStatus = dueAmount === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Due';
+
+      if (dueAmount > 0 && !salePartyName.trim()) {
+        setFeedback({
+          type: 'error',
+          text: 'Please enter a Party / Customer Name when there is a remaining due.',
+        });
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
       const category =
@@ -182,66 +238,38 @@ export function SalesExpensesView({
         amount: total,
         payment_method: saleMethod,
         notes: saleNotes.trim(),
+        ...(isCreditEligibleSale
+          ? {
+              party_name: salePartyName.trim(),
+              party_phone: salePartyPhone.trim(),
+              payment_status: paymentStatus,
+              paid_amount: paidAmount,
+              due_amount: dueAmount,
+              fy_label: settings.fy_label,
+            }
+          : {}),
       });
       await onRefresh();
       setSaleItemId('');
       setSaleQuantity('1');
       setSaleUnitPrice('');
       setSaleDescription('');
+      setSalePaymentMode('full');
+      setSalePaidNow('');
+      setSalePartyName('');
+      setSalePartyPhone('');
       setSaleNotes('');
-      setFeedback({ type: 'success', text: 'Sale recorded and saved to Google Sheets.' });
+      setFeedback({
+        type: 'success',
+        text:
+          dueAmount > 0
+            ? 'Credit sale recorded, stock updated, and party due saved to Google Sheets.'
+            : 'Sale recorded and saved to Google Sheets.',
+      });
     } catch (err) {
       setFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Failed to save sale.',
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSaveEnrollment(e: React.FormEvent) {
-    e.preventDefault();
-    setFeedback(null);
-    setSubmitting(true);
-    try {
-      if (enrollSubMode === 'new') {
-        await createEnrollmentApi({
-          enrollment_date: enrollDate,
-          student_name: studentName.trim(),
-          phone: studentPhone.trim(),
-          course_name: courseName.trim(),
-          total_fee: Number(totalFee) || 0,
-          paid_amount: Number(paidAmount) || 0,
-          payment_method: enrollMethod,
-          notes: enrollNotes.trim(),
-        });
-        setStudentName('');
-        setStudentPhone('');
-        setTotalFee('');
-        setPaidAmount('');
-        setEnrollNotes('');
-        setFeedback({ type: 'success', text: 'Student enrollment & fee saved to Google Sheets.' });
-      } else {
-        if (!selectedEnrollmentId) {
-          throw new Error('Please select a student with a pending fee balance.');
-        }
-        await recordEnrollmentPaymentApi(selectedEnrollmentId, {
-          date: installmentDate,
-          amount: Number(installmentAmount) || 0,
-          payment_method: installmentMethod,
-          notes: installmentNotes.trim(),
-        });
-        setSelectedEnrollmentId('');
-        setInstallmentAmount('');
-        setInstallmentNotes('');
-        setFeedback({ type: 'success', text: 'Fee installment recorded in Google Sheets.' });
-      }
-      await onRefresh();
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save student fee.',
       });
     } finally {
       setSubmitting(false);
@@ -265,8 +293,12 @@ export function SalesExpensesView({
         business_line: expBusinessLine,
         category: expCategory,
         description: expDescription.trim() || expCategory,
-        item_id: expCategory === 'Inventory Purchase' && expItemId ? expItemId : undefined,
-        quantity: expCategory === 'Inventory Purchase' && expItemId ? Number(expQuantity) || 1 : 1,
+        item_id:
+          expCategory === 'Inventory / Stock Purchases' && expItemId ? expItemId : undefined,
+        quantity:
+          expCategory === 'Inventory / Stock Purchases' && expItemId
+            ? Number(expQuantity) || 1
+            : 1,
         unit_price: Number(expUnitPrice) || amount,
         amount,
         payment_method: expMethod,
@@ -308,10 +340,11 @@ export function SalesExpensesView({
   const filteredTransactions = transactions.filter((tx) => {
     if (typeFilter !== 'All' && tx.type !== typeFilter) return false;
     if (lineFilter !== 'All' && tx.business_line !== lineFilter) return false;
+    if (categoryFilter !== 'All' && tx.category !== categoryFilter) return false;
     if (monthFilter !== 'All' && !tx.date.startsWith(monthFilter)) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const hay = `${tx.description} ${tx.category} ${tx.business_line} ${tx.student_name} ${tx.item_name} ${tx.notes}`.toLowerCase();
+      const hay = `${tx.description} ${tx.category} ${tx.business_line} ${tx.student_name} ${tx.party_name || ''} ${tx.item_name} ${tx.notes}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -340,10 +373,10 @@ export function SalesExpensesView({
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-2 border-b border-stone-200">
         <div>
           <h1 className="text-xl font-semibold text-stone-900 tracking-tight">
-            Sales, Course Fees &amp; Expenses
+            Sales &amp; Expenses
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
-            Every entry saves directly to your active Google Sheet and updates inventory stock automatically.
+            Every entry saves directly to your active Google Sheet. Manage student course fees in the Course Fees tab.
           </p>
         </div>
 
@@ -359,17 +392,6 @@ export function SalesExpensesView({
             }`}
           >
             Record Sale
-          </button>
-          <button
-            type="button"
-            onClick={() => setEntryMode('enrollment')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              entryMode === 'enrollment'
-                ? 'bg-white text-stone-900 shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            Student Fee &amp; Enroll
           </button>
           <button
             type="button"
@@ -427,8 +449,15 @@ export function SalesExpensesView({
                 <select
                   value={saleBusinessLine}
                   onChange={(e) => {
-                    setSaleBusinessLine(e.target.value as BusinessLine);
+                    const nextLine = e.target.value as BusinessLine;
+                    setSaleBusinessLine(nextLine);
                     setSaleItemId('');
+                    if (nextLine !== 'Coffee Beans' && nextLine !== 'Gadgets & Machines') {
+                      setSalePaymentMode('full');
+                      setSalePaidNow('');
+                      setSalePartyName('');
+                      setSalePartyPhone('');
+                    }
                   }}
                   className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/10"
                 >
@@ -535,15 +564,146 @@ export function SalesExpensesView({
               </div>
             </div>
 
+            {isCreditEligibleSale && (
+              <div className="pt-3 border-t border-stone-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-medium text-stone-700">Payment Terms</div>
+                    <div className="text-xs text-stone-500">
+                      Choose Full Paid, Partial Payment, or Full Credit for this Coffee Beans / Gadgets &amp; Machines sale.
+                    </div>
+                  </div>
+                  <div className="inline-flex flex-wrap items-center p-0.5 bg-stone-100 border border-stone-200 rounded-md">
+                    {(
+                      [
+                        { id: 'full', label: 'Full Paid' },
+                        { id: 'partial', label: 'Partial Payment / Credit' },
+                        { id: 'credit', label: 'Full Credit / Due' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setSalePaymentMode(opt.id);
+                          if (opt.id === 'full' || opt.id === 'credit') {
+                            setSalePaidNow('');
+                          }
+                        }}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap transition-colors ${
+                          salePaymentMode === opt.id
+                            ? 'bg-white text-stone-900 shadow-xs'
+                            : 'text-stone-600 hover:text-stone-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {salePaymentMode !== 'full' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 bg-stone-50 border border-stone-200 rounded-md p-3.5">
+                    {salePaymentMode === 'partial' && (
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Amount Paid Now ({currency})
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          max={totalSaleAmount > 0 ? totalSaleAmount : undefined}
+                          step="any"
+                          required
+                          placeholder="0"
+                          value={salePaidNow}
+                          onChange={(e) => setSalePaidNow(e.target.value)}
+                          className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-stone-300 rounded-md focus:outline-none focus:ring-2 focus:ring-stone-900/10"
+                        />
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Party / Customer Name {computedRemainingDue > 0 ? '*' : ''}
+                      </label>
+                      <input
+                        type="text"
+                        list="ouz-credit-parties"
+                        required={computedRemainingDue > 0}
+                        placeholder="e.g. Himalayan Cafe"
+                        value={salePartyName}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSalePartyName(val);
+                          const matchedPhone = knownPartyPhoneMap.get(val);
+                          if (matchedPhone && !salePartyPhone) {
+                            setSalePartyPhone(matchedPhone);
+                          }
+                        }}
+                        className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-md focus:outline-none focus:ring-2 focus:ring-stone-900/10"
+                      />
+                      <datalist id="ouz-credit-parties">
+                        {knownParties.map((name) => (
+                          <option key={name} value={name} />
+                        ))}
+                      </datalist>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Phone (optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="98XXXXXXXX"
+                        value={salePartyPhone}
+                        onChange={(e) => setSalePartyPhone(e.target.value)}
+                        className="w-full px-3 py-2 text-sm font-mono bg-white border border-stone-300 rounded-md focus:outline-none focus:ring-2 focus:ring-stone-900/10"
+                      />
+                    </div>
+
+                    <div className="flex flex-col justify-center">
+                      <div className="text-xs text-stone-500">Remaining Due</div>
+                      <div
+                        className={`text-base font-semibold font-mono tabular-nums ${
+                          computedRemainingDue > 0 ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatCurrency(computedRemainingDue, currency)}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="pt-2 flex flex-wrap items-center justify-between gap-4 border-t border-stone-100">
-              <div className="text-sm text-stone-700">
-                Total Sale:{' '}
-                <span className="font-semibold font-mono tabular-nums text-stone-900">
-                  {formatCurrency(
-                    saleItemId ? computedSaleTotal : Number(saleUnitPrice) || 0,
-                    currency
-                  )}
+              <div className="text-sm text-stone-700 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  Total Sale:{' '}
+                  <span className="font-semibold font-mono tabular-nums text-stone-900">
+                    {formatCurrency(totalSaleAmount, currency)}
+                  </span>
                 </span>
+                {isCreditEligibleSale && salePaymentMode !== 'full' && (
+                  <>
+                    <span className="text-stone-300">·</span>
+                    <span>
+                      Paid:{' '}
+                      <span className="font-semibold font-mono tabular-nums text-emerald-700">
+                        {formatCurrency(effectivePaidNow, currency)}
+                      </span>
+                    </span>
+                    <span className="text-stone-300">·</span>
+                    <span>
+                      Due:{' '}
+                      <span className="font-semibold font-mono tabular-nums text-amber-700">
+                        {formatCurrency(computedRemainingDue, currency)}
+                      </span>
+                    </span>
+                  </>
+                )}
               </div>
               <button
                 type="submit"
@@ -552,250 +712,6 @@ export function SalesExpensesView({
               >
                 <Plus className="w-4 h-4" />
                 <span>{submitting ? 'Saving...' : 'Save Sale'}</span>
-              </button>
-            </div>
-          </form>
-        )}
-
-        {entryMode === 'enrollment' && (
-          <form onSubmit={handleSaveEnrollment} className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-sm font-semibold text-stone-900">
-                Barista Institute — Student Enrollments &amp; Fee Payments
-              </h2>
-              <div className="inline-flex items-center p-0.5 bg-stone-100 border border-stone-200 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => setEnrollSubMode('new')}
-                  className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                    enrollSubMode === 'new'
-                      ? 'bg-white text-stone-900 shadow-xs'
-                      : 'text-stone-600 hover:text-stone-900'
-                  }`}
-                >
-                  New Enrollment
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEnrollSubMode('installment')}
-                  className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                    enrollSubMode === 'installment'
-                      ? 'bg-white text-stone-900 shadow-xs'
-                      : 'text-stone-600 hover:text-stone-900'
-                  }`}
-                >
-                  Pay Remaining Balance ({openEnrollments.length})
-                </button>
-              </div>
-            </div>
-
-            {enrollSubMode === 'new' ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Enrollment Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={enrollDate}
-                    onChange={(e) => setEnrollDate(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Student Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Full name"
-                    value={studentName}
-                    onChange={(e) => setStudentName(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Phone (optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="98XXXXXXXX"
-                    value={studentPhone}
-                    onChange={(e) => setStudentPhone(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">Course</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Basic Barista Training"
-                    value={courseName}
-                    onChange={(e) => setCourseName(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Total Course Fee ({currency})
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="any"
-                    required
-                    placeholder="15000"
-                    value={totalFee}
-                    onChange={(e) => setTotalFee(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Paid Today ({currency})
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    required
-                    placeholder="5000"
-                    value={paidAmount}
-                    onChange={(e) => setPaidAmount(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Payment Method
-                  </label>
-                  <select
-                    value={enrollMethod}
-                    onChange={(e) => setEnrollMethod(e.target.value as PaymentMethod)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
-                  >
-                    {PAYMENT_METHODS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Notes (optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Batch timing or remarks"
-                    value={enrollNotes}
-                    onChange={(e) => setEnrollNotes(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Select Student with Balance Due
-                  </label>
-                  <select
-                    required
-                    value={selectedEnrollmentId}
-                    onChange={(e) => {
-                      setSelectedEnrollmentId(e.target.value);
-                      const found = enrollments.find((en) => en.id === e.target.value);
-                      if (found) setInstallmentAmount(String(found.balance_due));
-                    }}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
-                  >
-                    <option value="">-- Choose student --</option>
-                    {openEnrollments.map((en) => (
-                      <option key={en.id} value={en.id}>
-                        {en.student_name} · {en.course_name} (Due: {formatCurrency(en.balance_due, currency)})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Payment Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={installmentDate}
-                    onChange={(e) => setInstallmentDate(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Amount ({currency})
-                    {selectedEnrollment
-                      ? ` · Max ${formatCurrency(selectedEnrollment.balance_due, currency)}`
-                      : ''}
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    step="any"
-                    required
-                    value={installmentAmount}
-                    onChange={(e) => setInstallmentAmount(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-stone-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Payment Method
-                  </label>
-                  <select
-                    value={installmentMethod}
-                    onChange={(e) => setInstallmentMethod(e.target.value as PaymentMethod)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
-                  >
-                    {PAYMENT_METHODS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-3">
-                  <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Notes (optional)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Installment receipt note"
-                    value={installmentNotes}
-                    onChange={(e) => setInstallmentNotes(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="pt-2 flex items-center justify-end border-t border-stone-100">
-              <button
-                type="submit"
-                disabled={submitting || !status.connected}
-                className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-medium bg-stone-900 text-white rounded-md hover:bg-stone-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span>
-                  {submitting
-                    ? 'Saving...'
-                    : enrollSubMode === 'new'
-                    ? 'Save Enrollment'
-                    : 'Record Fee Payment'}
-                </span>
               </button>
             </div>
           </form>
@@ -823,7 +739,7 @@ export function SalesExpensesView({
                         setExpCategory('Training Milk & Beans');
                         setExpItemId('');
                       } else if (INSTITUTE_EXPENSE_CATEGORIES.slice(0, 3).includes(expCategory)) {
-                        setExpCategory('Inventory Purchase');
+                        setExpCategory('Inventory / Stock Purchases');
                       }
                     }}
                     className={`px-2.5 py-1 text-xs font-medium rounded-sm whitespace-nowrap transition-colors ${
@@ -858,7 +774,7 @@ export function SalesExpensesView({
                   value={expCategory}
                   onChange={(e) => {
                     setExpCategory(e.target.value);
-                    if (e.target.value !== 'Inventory Purchase') setExpItemId('');
+                    if (e.target.value !== 'Inventory / Stock Purchases') setExpItemId('');
                   }}
                   className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
                 >
@@ -886,7 +802,7 @@ export function SalesExpensesView({
                       setExpCategory('Training Milk & Beans');
                       setExpItemId('');
                     } else if (INSTITUTE_EXPENSE_CATEGORIES.slice(0, 3).includes(expCategory)) {
-                      setExpCategory('Inventory Purchase');
+                      setExpCategory('Rent');
                     }
                   }}
                   className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
@@ -915,11 +831,11 @@ export function SalesExpensesView({
                 </select>
               </div>
 
-              {expCategory === 'Inventory Purchase' && (
+              {expCategory === 'Inventory / Stock Purchases' && (
                 <>
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-stone-600 mb-1">
-                      Inventory Item to Restock (optional)
+                      Inventory Item to Restock (tip: use Purchases tab for full supplier &amp; expiry tracking)
                     </label>
                     <select
                       value={expItemId}
@@ -1053,89 +969,6 @@ export function SalesExpensesView({
         )}
       </div>
 
-      {/* Barista Institute Student Balances (visible when there are enrollments) */}
-      {enrollments.length > 0 && (
-        <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-stone-200 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-stone-900">
-              Barista Institute Enrollments ({enrollments.length})
-            </h2>
-            <span className="text-xs text-stone-500 tabular-nums">
-              Total Pending:{' '}
-              <span className="font-mono font-medium text-stone-900">
-                {formatCurrency(
-                  enrollments.reduce((s, e) => s + e.balance_due, 0),
-                  currency
-                )}
-              </span>
-            </span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-stone-200 bg-stone-50 text-xs font-medium text-stone-500">
-                  <th className="py-2.5 px-5">Date</th>
-                  <th className="py-2.5 px-4">Student</th>
-                  <th className="py-2.5 px-4">Course</th>
-                  <th className="py-2.5 px-4 text-right">Total Fee</th>
-                  <th className="py-2.5 px-4 text-right">Paid</th>
-                  <th className="py-2.5 px-4 text-right">Balance Due</th>
-                  <th className="py-2.5 px-5 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100 text-sm">
-                {enrollments.map((en) => (
-                  <tr key={en.id} className="hover:bg-stone-50/70">
-                    <td className="py-2.5 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
-                      {formatDateShort(en.enrollment_date)}
-                    </td>
-                    <td className="py-2.5 px-4">
-                      <div className="font-medium text-stone-900">{en.student_name}</div>
-                      {en.phone && (
-                        <div className="text-xs text-stone-500 font-mono">{en.phone}</div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-4 text-stone-700">{en.course_name}</td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-stone-700">
-                      {formatCurrency(en.total_fee, currency)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700">
-                      {formatCurrency(en.paid_amount, currency)}
-                    </td>
-                    <td
-                      className={`py-2.5 px-4 text-right font-mono tabular-nums font-medium ${
-                        en.balance_due > 0 ? 'text-amber-700' : 'text-stone-500'
-                      }`}
-                    >
-                      {en.balance_due > 0 ? formatCurrency(en.balance_due, currency) : 'Paid in full'}
-                    </td>
-                    <td className="py-2.5 px-5 text-right">
-                      {en.balance_due > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEntryMode('enrollment');
-                            setEnrollSubMode('installment');
-                            setSelectedEnrollmentId(en.id);
-                            setInstallmentAmount(String(en.balance_due));
-                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                          }}
-                          className="text-xs font-medium text-stone-800 hover:text-stone-950 underline underline-offset-4 whitespace-nowrap"
-                        >
-                          Collect Fee
-                        </button>
-                      ) : (
-                        <span className="text-xs text-emerald-700">Settled</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
       {/* Transactions Ledger */}
       <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
         <div className="p-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
@@ -1171,6 +1004,19 @@ export function SalesExpensesView({
               <option value="Coffee Beans">Coffee Beans</option>
               <option value="Gadgets & Machines">Gadgets &amp; Machines</option>
               <option value="General Operations">General Operations</option>
+            </select>
+
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="px-3 py-1.5 text-sm border border-stone-300 rounded-md bg-white"
+            >
+              <option value="All">All Categories</option>
+              {availableCategories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
             </select>
 
             <select
@@ -1216,44 +1062,74 @@ export function SalesExpensesView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 text-sm">
-                {filteredTransactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-stone-50/70">
-                    <td className="py-3 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
-                      {formatDateShort(tx.date)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2 font-medium text-stone-900">
-                        {tx.type === 'Income' ? (
-                          <ArrowUpRight className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                        ) : (
-                          <ArrowDownRight className="w-3.5 h-3.5 text-red-700 shrink-0" />
-                        )}
-                        <span>{tx.description}</span>
-                      </div>
-                      {(tx.notes || tx.quantity > 1) && (
-                        <div className="text-xs text-stone-500 pl-5">
-                          {tx.quantity > 1 ? `Qty ${tx.quantity}` : ''}
-                          {tx.quantity > 1 && tx.notes ? ' · ' : ''}
-                          {tx.notes}
+                {filteredTransactions.map((tx) => {
+                  const hasDue = tx.type === 'Income' && (tx.due_amount ?? 0) > 0;
+                  const paidAmt = tx.paid_amount ?? tx.amount;
+                  return (
+                    <tr key={tx.id} className="hover:bg-stone-50/70">
+                      <td className="py-3 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
+                        {formatDateShort(tx.date)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2 font-medium text-stone-900">
+                          {tx.type === 'Income' ? (
+                            <ArrowUpRight className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          ) : (
+                            <ArrowDownRight className="w-3.5 h-3.5 text-red-700 shrink-0" />
+                          )}
+                          <span>{tx.description}</span>
                         </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-stone-600">
-                      {tx.business_line} · {tx.category}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-stone-500 whitespace-nowrap">
-                      {tx.payment_method}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-right font-mono font-medium whitespace-nowrap tabular-nums ${
-                        tx.type === 'Income' ? 'text-emerald-700' : 'text-red-700'
-                      }`}
-                    >
-                      {tx.type === 'Income' ? '+' : '-'}
-                      {formatCurrency(tx.amount, currency)}
-                    </td>
-                    <td className="py-3 px-5 text-right whitespace-nowrap">
-                      {confirmDeleteId === tx.id ? (
+                        {(tx.notes || tx.quantity > 1 || tx.party_name || hasDue) && (
+                          <div className="text-xs text-stone-500 pl-5">
+                            {tx.quantity > 1 ? `Qty ${tx.quantity}` : ''}
+                            {tx.quantity > 1 && tx.party_name ? ' · ' : ''}
+                            {tx.party_name ? `Party: ${tx.party_name}` : ''}
+                            {hasDue
+                              ? `${tx.quantity > 1 || tx.party_name ? ' · ' : ''}${
+                                  tx.payment_status === 'Due' ? 'Full Credit' : 'Partial Credit'
+                                }`
+                              : ''}
+                            {(tx.quantity > 1 || tx.party_name || hasDue) && tx.notes
+                              ? ' · '
+                              : ''}
+                            {tx.notes}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-stone-600">
+                        {tx.business_line} · {tx.category}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-stone-500 whitespace-nowrap">
+                        {tx.payment_method}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono whitespace-nowrap tabular-nums">
+                        <div
+                          className={`font-medium ${
+                            tx.type === 'Income'
+                              ? hasDue && paidAmt === 0
+                                ? 'text-stone-900'
+                                : 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {tx.type === 'Income' ? '+' : '-'}
+                          {formatCurrency(tx.amount, currency)}
+                        </div>
+                        {hasDue && (
+                          <div className="text-xs text-stone-500">
+                            Rec: {formatCurrency(paidAmt, currency)} ·{' '}
+                            <span className="text-amber-700 font-medium">
+                              Due: {formatCurrency(tx.due_amount ?? 0, currency)}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-5 text-right whitespace-nowrap">
+                      {tx.notes.startsWith('Ref: PUR-') ? (
+                        <span className="text-xs text-stone-400">Synced · Purchases</span>
+                      ) : tx.notes.startsWith('Ref: CHY-') ? (
+                        <span className="text-xs text-stone-400">Synced · Red Cherry</span>
+                      ) : confirmDeleteId === tx.id ? (
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
@@ -1282,7 +1158,8 @@ export function SalesExpensesView({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

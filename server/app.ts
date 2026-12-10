@@ -16,17 +16,31 @@ import {
 } from './auth.ts';
 import {
   adjustInventoryStock,
+  createCherryBatch,
   createEnrollment,
   createInventoryItem,
+  createPurchase,
+  createSalaryRecord,
+  createStaffMember,
   createTransaction,
+  deleteCherryBatch,
   deleteInventoryItem,
+  deletePurchase,
+  deleteSalaryRecord,
+  deleteStaffMember,
   deleteTransaction,
   ensureSheetStructure,
   getConnectionStatus,
   getWorkspaceData,
+  pushCogsToInventory,
+  recordCreditPayment,
   recordEnrollmentPayment,
+  recordPartyCreditPayment,
+  updateCherryBatch,
   updateInventoryItem,
+  updatePurchase,
   updateSettings,
+  updateStaffMember,
 } from './sheets.ts';
 
 function sendError(res: express.Response, err: unknown, status = 400) {
@@ -214,6 +228,132 @@ export function createApiApp(): express.Express {
     try {
       const updated = await recordEnrollmentPayment(req.params.id, req.body);
       res.json(updated);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/staff', requireAdminAuth, async (req, res) => {
+    try {
+      const created = await createStaffMember(req.body);
+      res.status(201).json(created);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.put('/api/staff/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const updated = await updateStaffMember(req.params.id, req.body);
+      res.json(updated);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.delete('/api/staff/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await deleteStaffMember(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/salary', requireAdminAuth, async (req, res) => {
+    try {
+      const created = await createSalaryRecord(req.body);
+      res.status(201).json(created);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.delete('/api/salary/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await deleteSalaryRecord(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/purchases', requireAdminAuth, async (req, res) => {
+    try {
+      const created = await createPurchase(req.body);
+      res.status(201).json(created);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.put('/api/purchases/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const updated = await updatePurchase(req.params.id, req.body);
+      res.json(updated);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.delete('/api/purchases/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await deletePurchase(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/credit/party-payment', requireAdminAuth, async (req, res) => {
+    try {
+      const result = await recordPartyCreditPayment(req.body);
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/credit/:id/payment', requireAdminAuth, async (req, res) => {
+    try {
+      const result = await recordCreditPayment(req.params.id, req.body);
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/cherry-batches', requireAdminAuth, async (req, res) => {
+    try {
+      const created = await createCherryBatch(req.body);
+      res.status(201).json(created);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.put('/api/cherry-batches/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const updated = await updateCherryBatch(req.params.id, req.body);
+      res.json(updated);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.delete('/api/cherry-batches/:id', requireAdminAuth, async (req, res) => {
+    try {
+      await deleteCherryBatch(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  app.post('/api/cherry-batches/push-inventory', requireAdminAuth, async (req, res) => {
+    try {
+      const item = await pushCogsToInventory(req.body);
+      res.status(201).json(item);
     } catch (err) {
       sendError(res, err, 400);
     }

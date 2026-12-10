@@ -6,6 +6,8 @@ export type BusinessLine =
 
 export type InventoryCategory =
   | 'Coffee Beans'
+  | 'Red Cherry'
+  | 'Green Beans'
   | 'Gadgets & Machines'
   | 'Institute Supplies';
 
@@ -15,7 +17,13 @@ export type PaymentMethod = 'Cash' | 'QR / eSewa / Khalti' | 'Bank Transfer' | '
 
 export type EnrollmentStatus = 'Paid' | 'Partial' | 'Pending';
 
+export type CreditStatus = 'Paid' | 'Partial' | 'Due';
+
 export type StockMovementType = 'Sale' | 'Purchase' | 'Adjustment';
+
+export type StaffStatus = 'Active' | 'Inactive';
+
+export type SalaryRecordType = 'Advance' | 'Salary';
 
 export interface FinancialYearSettings {
   fy_label: string;
@@ -23,6 +31,7 @@ export interface FinancialYearSettings {
   fy_end_date: string;
   currency: string;
   business_name: string;
+  working_days?: number;
 }
 
 export interface InventoryItem {
@@ -57,6 +66,12 @@ export interface Transaction {
   payment_method: PaymentMethod | string;
   notes: string;
   created_at: string;
+  party_name?: string;
+  party_phone?: string;
+  payment_status?: CreditStatus;
+  paid_amount?: number;
+  due_amount?: number;
+  fy_label?: string;
 }
 
 export interface Enrollment {
@@ -103,6 +118,113 @@ export interface AuthSessionStatus {
   username?: string;
 }
 
+export interface StaffMember {
+  id: string;
+  staff_name: string;
+  role: string;
+  monthly_base_salary: number;
+  join_date: string;
+  status: StaffStatus;
+  notes: string;
+  updated_at: string;
+}
+
+export interface SalaryRecord {
+  id: string;
+  date: string;
+  fy_label: string;
+  month: string;
+  staff_id: string;
+  staff_name: string;
+  record_type: SalaryRecordType;
+  base_salary: number;
+  working_days: number;
+  absent_days: number;
+  leave_deduction: number;
+  overtime_hours: number;
+  overtime_bonus: number;
+  advance_taken: number;
+  net_paid: number;
+  business_line: BusinessLine;
+  payment_method: PaymentMethod | string;
+  notes: string;
+  transaction_id: string;
+  created_at: string;
+}
+
+export interface PurchaseRecord {
+  id: string;
+  date: string;
+  fy_label: string;
+  month: string;
+  supplier_name: string;
+  item_id: string;
+  item_name: string;
+  category: InventoryCategory;
+  unit_size: string;
+  quantity: number;
+  unit_cost: number;
+  total_amount: number;
+  expiry_date: string;
+  payment_method: PaymentMethod | string;
+  notes: string;
+  transaction_id: string;
+  stock_movement_id: string;
+  created_at: string;
+}
+
+export interface CreditPayment {
+  id: string;
+  date: string;
+  fy_label: string;
+  transaction_id: string;
+  party_name: string;
+  party_phone: string;
+  business_line: 'Coffee Beans' | 'Gadgets & Machines';
+  item_name: string;
+  amount_paid: number;
+  due_after: number;
+  payment_method: PaymentMethod | string;
+  notes: string;
+  created_at: string;
+}
+
+export type CherryStage =
+  | 'Fresh Cherry'
+  | 'Processing/Drying'
+  | 'Parchment/Green Ready'
+  | 'Roasted/Completed';
+
+export interface CherryBatch {
+  id: string;
+  date: string;
+  fy_label: string;
+  batch_name: string;
+  supplier_name: string;
+  process_method: string;
+  stage: CherryStage;
+  cherry_weight_kg: number;
+  green_output_kg: number;
+  roasted_weight_sent_kg: number;
+  roasted_output_kg: number;
+  cherry_cost: number;
+  processing_cost: number;
+  drying_hulling_cost: number;
+  roasting_rate_per_kg: number;
+  roasting_fee: number;
+  packaging_cost: number;
+  total_cost: number;
+  active_weight_kg: number;
+  cost_per_kg: number;
+  bag_weight_g: number;
+  cost_per_bag: number;
+  target_selling_price: number;
+  notes: string;
+  transaction_id: string;
+  purchase_id?: string;
+  created_at: string;
+}
+
 export interface WorkspaceData {
   status: ConnectionStatus;
   settings: FinancialYearSettings;
@@ -110,6 +232,11 @@ export interface WorkspaceData {
   transactions: Transaction[];
   enrollments: Enrollment[];
   stockMovements: StockMovement[];
+  staffList: StaffMember[];
+  salaryRecords: SalaryRecord[];
+  purchases: PurchaseRecord[];
+  creditPayments: CreditPayment[];
+  cherryBatches: CherryBatch[];
 }
 
 export interface FyPreset {
@@ -146,4 +273,5 @@ export const DEFAULT_SETTINGS: FinancialYearSettings = {
   fy_end_date: '2027-07-16',
   currency: 'NPR',
   business_name: 'OuzCoffee&Co.',
+  working_days: 26,
 };
