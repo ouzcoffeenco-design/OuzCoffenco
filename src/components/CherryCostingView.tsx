@@ -20,6 +20,7 @@ import type {
   CherryBatch,
   CherryStage,
   PaymentMethod,
+  UserRole,
   WorkspaceData,
 } from '../types.ts';
 import {
@@ -31,6 +32,7 @@ import {
 
 interface CherryCostingViewProps {
   data: WorkspaceData;
+  userRole?: UserRole;
   onRefresh: () => Promise<void>;
 }
 
@@ -73,7 +75,7 @@ function formatKg(n: number): string {
   return String(round3(Math.max(0, n)));
 }
 
-export function CherryCostingView({ data, onRefresh }: CherryCostingViewProps) {
+export function CherryCostingView({ data, userRole = 'admin', onRefresh }: CherryCostingViewProps) {
   const { settings, inventory, purchases, cherryBatches, stockMovements } = data;
   const currency = settings.currency || 'NPR';
   const defaultDate = useMemo(
@@ -1792,6 +1794,13 @@ export function CherryCostingView({ data, onRefresh }: CherryCostingViewProps) {
                           {formatDateShort(batch.date)}
                           {batch.supplier_name ? ` · ${batch.supplier_name}` : ''}
                         </div>
+                        {userRole === 'admin' && (batch.created_by || batch.last_edited_by) && (
+                          <div className="text-[11px] text-stone-400 mt-0.5">
+                            {batch.created_by ? `By ${batch.created_by}` : ''}
+                            {batch.created_by && batch.last_edited_by ? ' · ' : ''}
+                            {batch.last_edited_by ? `Edited: ${batch.last_edited_by}` : ''}
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-3 px-4 text-xs">
@@ -1848,33 +1857,35 @@ export function CherryCostingView({ data, onRefresh }: CherryCostingViewProps) {
                             <span>Load</span>
                           </button>
 
-                          {confirmDeleteId === batch.id ? (
-                            <span className="inline-flex items-center gap-1 text-xs">
+                          {userRole === 'admin' && (
+                            confirmDeleteId === batch.id ? (
+                              <span className="inline-flex items-center gap-1 text-xs">
+                                <button
+                                  type="button"
+                                  disabled={submitting}
+                                  onClick={() => handleDeleteBatch(batch.id)}
+                                  className="px-2 py-1 text-white bg-red-600 rounded hover:bg-red-700"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-1.5 py-1 text-stone-600 hover:text-stone-900"
+                                >
+                                  Cancel
+                                </button>
+                              </span>
+                            ) : (
                               <button
                                 type="button"
-                                disabled={submitting}
-                                onClick={() => handleDeleteBatch(batch.id)}
-                                className="px-2 py-1 text-white bg-red-600 rounded hover:bg-red-700"
+                                onClick={() => setConfirmDeleteId(batch.id)}
+                                className="p-1.5 text-stone-400 hover:text-red-600 rounded hover:bg-red-50"
+                                title="Delete batch"
                               >
-                                Confirm
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="px-1.5 py-1 text-stone-600 hover:text-stone-900"
-                              >
-                                Cancel
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(batch.id)}
-                              className="p-1.5 text-stone-400 hover:text-red-600 rounded hover:bg-red-50"
-                              title="Delete batch"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            )
                           )}
                         </div>
                       </td>

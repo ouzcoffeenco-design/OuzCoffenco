@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import { JWT } from 'google-auth-library';
 import type {
+  AuditActionType,
+  AuditLogEntry,
+  AuditModule,
   BusinessLine,
+  CashBankAccount,
+  CashBankEntry,
+  CashBankEntryType,
   CherryBatch,
   CherryStage,
   ConnectionStatus,
@@ -15,15 +21,18 @@ import type {
   PurchaseRecord,
   StockMovement,
   StockMovementType,
+  StaffAccessAccount,
   StaffMember,
   StaffStatus,
   SalaryRecord,
   SalaryRecordType,
   Transaction,
   TransactionType,
+  UserRole,
   WorkspaceData,
 } from '../src/types.ts';
 import { DEFAULT_SETTINGS } from '../src/types.ts';
+import { hashPin, verifyPinHash, type ActorContext } from './auth.ts';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -38,6 +47,9 @@ const TABS = {
   PURCHASES: 'Purchases',
   CREDIT_PAYMENTS: 'Credit_Payments',
   CHERRY_BATCHES: 'Cherry_Batches',
+  CASH_BANK_LEDGER: 'Cash_Bank_Ledger',
+  STAFF_ACCESS: 'Staff_Access',
+  AUDIT_LOG: 'Audit_Log',
 } as const;
 
 const TAB_HEADERS: Record<string, string[]> = {
@@ -55,6 +67,10 @@ const TAB_HEADERS: Record<string, string[]> = {
     'roast_date',
     'expiry_date',
     'updated_at',
+    'created_by',
+    'created_at',
+    'last_edited_by',
+    'last_edited_at',
   ],
   [TABS.TRANSACTIONS]: [
     'id',
@@ -79,6 +95,9 @@ const TAB_HEADERS: Record<string, string[]> = {
     'paid_amount',
     'due_amount',
     'fy_label',
+    'created_by',
+    'last_edited_by',
+    'last_edited_at',
   ],
   [TABS.ENROLLMENTS]: [
     'id',
@@ -94,6 +113,9 @@ const TAB_HEADERS: Record<string, string[]> = {
     'created_at',
     'batch_timing',
     'batch_serial',
+    'created_by',
+    'last_edited_by',
+    'last_edited_at',
   ],
   [TABS.STOCK_MOVEMENTS]: [
     'id',
@@ -158,6 +180,9 @@ const TAB_HEADERS: Record<string, string[]> = {
     'transaction_id',
     'stock_movement_id',
     'created_at',
+    'created_by',
+    'last_edited_by',
+    'last_edited_at',
   ],
   [TABS.CREDIT_PAYMENTS]: [
     'id',
@@ -202,6 +227,42 @@ const TAB_HEADERS: Record<string, string[]> = {
     'transaction_id',
     'created_at',
     'purchase_id',
+    'created_by',
+    'last_edited_by',
+    'last_edited_at',
+  ],
+  [TABS.CASH_BANK_LEDGER]: [
+    'id',
+    'date',
+    'fy_label',
+    'entry_type',
+    'account',
+    'amount',
+    'notes',
+    'created_at',
+  ],
+  [TABS.STAFF_ACCESS]: [
+    'id',
+    'staff_id',
+    'staff_name',
+    'role_title',
+    'pin_hash',
+    'status',
+    'created_at',
+    'updated_at',
+    'created_by',
+  ],
+  [TABS.AUDIT_LOG]: [
+    'id',
+    'timestamp',
+    'actor_role',
+    'actor_id',
+    'actor_name',
+    'actor_label',
+    'action_type',
+    'module',
+    'record_id',
+    'summary',
   ],
 };
 
@@ -388,7 +449,7 @@ export async function ensureSheetStructure(force = false): Promise<{
     if (firstRow.length === 0) {
       if (tab === TABS.SETTINGS) {
         updates.push({
-          range: `${TABS.SETTINGS}!A1:B7`,
+          range: `${TABS.SETTINGS}!A1:B9`,
           values: [
             TAB_HEADERS[TABS.SETTINGS],
             ['fy_label', DEFAULT_SETTINGS.fy_label],
@@ -397,6 +458,8 @@ export async function ensureSheetStructure(force = false): Promise<{
             ['currency', DEFAULT_SETTINGS.currency],
             ['business_name', DEFAULT_SETTINGS.business_name],
             ['working_days', DEFAULT_SETTINGS.working_days ?? 26],
+            ['opening_cash_balance', DEFAULT_SETTINGS.opening_cash_balance ?? 0],
+            ['opening_bank_balance', DEFAULT_SETTINGS.opening_bank_balance ?? 0],
           ],
         });
       } else {
@@ -450,6 +513,8 @@ function parseSettings(rows: unknown[][]): FinancialYearSettings {
     if (k) map[k] = v;
   }
   const parsedDays = Number(map.working_days);
+  const openingCash = Number(map.opening_cash_balance);
+  const openingBank = Number(map.opening_bank_balance);
   return {
     fy_label: map.fy_label || DEFAULT_SETTINGS.fy_label,
     fy_start_date: map.fy_start_date || DEFAULT_SETTINGS.fy_start_date,
@@ -457,6 +522,8 @@ function parseSettings(rows: unknown[][]): FinancialYearSettings {
     currency: map.currency || DEFAULT_SETTINGS.currency,
     business_name: map.business_name || DEFAULT_SETTINGS.business_name,
     working_days: Number.isFinite(parsedDays) && parsedDays >= 1 && parsedDays <= 31 ? parsedDays : 26,
+    opening_cash_balance: Number.isFinite(openingCash) ? openingCash : 0,
+    opening_bank_balance: Number.isFinite(openingBank) ? openingBank : 0,
   };
 }
 
@@ -468,6 +535,7 @@ function parseInventory(rows: unknown[][]): InventoryItem[] {
     const itemName = str(r[1]);
     if (!id || !itemName) continue;
     const category = normalizeInventoryCategory(r[2]);
+    const updatedAt = str(r[11]);
 
     items.push({
       id,
@@ -481,7 +549,11 @@ function parseInventory(rows: unknown[][]): InventoryItem[] {
       roast_batch: str(r[8]),
       roast_date: str(r[9]),
       expiry_date: str(r[10]),
-      updated_at: str(r[11]),
+      updated_at: updatedAt,
+      created_by: str(r[12]),
+      created_at: str(r[13]) || updatedAt,
+      last_edited_by: str(r[14]),
+      last_edited_at: str(r[15]),
     });
   }
   return items.sort((a, b) => a.item_name.localeCompare(b.item_name));
@@ -540,6 +612,9 @@ function parseTransactions(rows: unknown[][]): Transaction[] {
       paid_amount: rawPaid,
       due_amount: rawDue,
       fy_label: str(r[21]),
+      created_by: str(r[22]),
+      last_edited_by: str(r[23]),
+      last_edited_at: str(r[24]),
     });
   }
   return list.sort((a, b) => {
@@ -577,6 +652,9 @@ function parseEnrollments(rows: unknown[][]): Enrollment[] {
       status,
       notes: str(r[9]),
       created_at: str(r[10]),
+      created_by: str(r[13]),
+      last_edited_by: str(r[14]),
+      last_edited_at: str(r[15]),
     });
   }
 
@@ -678,7 +756,12 @@ function parseSalaryRecords(rows: unknown[][]): SalaryRecord[] {
     const id = str(r[0]);
     if (!id) continue;
     const typeRaw = str(r[6]);
-    const record_type: SalaryRecordType = typeRaw === 'Advance' ? 'Advance' : 'Salary';
+    const record_type: SalaryRecordType =
+      typeRaw === 'Advance'
+        ? 'Advance'
+        : typeRaw === 'Overtime Bonus'
+        ? 'Overtime Bonus'
+        : 'Salary';
     const blRaw = str(r[15]);
     const business_line: BusinessLine =
       blRaw === 'Barista Institute' ||
@@ -745,6 +828,9 @@ function parsePurchases(rows: unknown[][]): PurchaseRecord[] {
       transaction_id: str(r[15]),
       stock_movement_id: str(r[16]),
       created_at: str(r[17]),
+      created_by: str(r[18]),
+      last_edited_by: str(r[19]),
+      last_edited_at: str(r[20]),
     });
   }
   return list.sort((a, b) => {
@@ -860,6 +946,9 @@ function parseCherryBatches(rows: unknown[][]): CherryBatch[] {
       transaction_id: str(r[24]),
       created_at: str(r[25]),
       purchase_id: str(r[26]),
+      created_by: str(r[27]),
+      last_edited_by: str(r[28]),
+      last_edited_at: str(r[29]),
     });
   }
   return list.sort((a, b) => {
@@ -867,6 +956,345 @@ function parseCherryBatches(rows: unknown[][]): CherryBatch[] {
     if (dateCmp !== 0) return dateCmp;
     return b.created_at.localeCompare(a.created_at);
   });
+}
+
+function normalizeCashBankEntryType(raw: unknown): CashBankEntryType {
+  const s = str(raw);
+  if (
+    s === 'Owner Capital In' ||
+    s === 'Owner Drawings Out' ||
+    s === 'Cash to Bank' ||
+    s === 'Bank to Cash'
+  ) {
+    return s;
+  }
+  return 'Owner Capital In';
+}
+
+function parseCashBankEntries(rows: unknown[][]): CashBankEntry[] {
+  const list: CashBankEntry[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    if (!id) continue;
+    const entry_type = normalizeCashBankEntryType(r[3]);
+    const rawAccount = str(r[4]);
+    const account: CashBankAccount =
+      entry_type === 'Cash to Bank'
+        ? 'Cash'
+        : entry_type === 'Bank to Cash'
+        ? 'Bank'
+        : rawAccount === 'Bank'
+        ? 'Bank'
+        : 'Cash';
+
+    list.push({
+      id,
+      date: str(r[1]),
+      fy_label: str(r[2]),
+      entry_type,
+      account,
+      amount: Math.max(0, num(r[5])),
+      notes: str(r[6]),
+      created_at: str(r[7]),
+    });
+  }
+  return list.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+interface StaffAccessInternalRow extends StaffAccessAccount {
+  pin_hash: string;
+}
+
+function parseStaffAccessInternal(rows: unknown[][]): StaffAccessInternalRow[] {
+  const list: StaffAccessInternalRow[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    const staffId = str(r[1]);
+    const staffName = str(r[2]);
+    if (!id || !staffId || !staffName) continue;
+    const statusRaw = str(r[5]);
+    const status: StaffStatus = statusRaw === 'Inactive' ? 'Inactive' : 'Active';
+    list.push({
+      id,
+      staff_id: staffId,
+      staff_name: staffName,
+      role_title: str(r[3]) || 'Staff',
+      pin_hash: str(r[4]),
+      status,
+      created_at: str(r[6]),
+      updated_at: str(r[7]),
+      created_by: str(r[8]),
+    });
+  }
+  return list.sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'Active' ? -1 : 1;
+    return a.staff_id.localeCompare(b.staff_id);
+  });
+}
+
+function toPublicStaffAccess(row: StaffAccessInternalRow): StaffAccessAccount {
+  return {
+    id: row.id,
+    staff_id: row.staff_id,
+    staff_name: row.staff_name,
+    role_title: row.role_title,
+    status: row.status,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    created_by: row.created_by,
+  };
+}
+
+function parseAuditLogs(rows: unknown[][]): AuditLogEntry[] {
+  const list: AuditLogEntry[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const id = str(r[0]);
+    if (!id) continue;
+    const roleRaw = str(r[2]);
+    const actor_role: UserRole = roleRaw === 'staff' ? 'staff' : 'admin';
+    const actRaw = str(r[6]);
+    const action_type: AuditActionType =
+      actRaw === 'Edited' ? 'Edited' : actRaw === 'Deleted' ? 'Deleted' : 'Added';
+    const modRaw = str(r[7]);
+    const module: AuditModule =
+      modRaw === 'Purchases' ||
+      modRaw === 'Inventory' ||
+      modRaw === 'Red Cherry COGS' ||
+      modRaw === 'Course Enrollment'
+        ? modRaw
+        : 'Sales';
+
+    list.push({
+      id,
+      timestamp: str(r[1]),
+      actor_role,
+      actor_id: str(r[3]),
+      actor_name: str(r[4]),
+      actor_label: str(r[5]),
+      action_type,
+      module,
+      record_id: str(r[8]),
+      summary: str(r[9]),
+    });
+  }
+  return list.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+}
+
+function actorLabelOf(actor?: ActorContext): string {
+  return actor?.label || 'Admin (system)';
+}
+
+async function appendAuditLog(
+  cfg: EnvConfig,
+  actor: ActorContext | undefined,
+  actionType: AuditActionType,
+  module: AuditModule,
+  recordId: string,
+  summary: string,
+  timestamp = new Date().toISOString()
+): Promise<void> {
+  const effective: ActorContext = actor || {
+    role: 'admin',
+    actorId: 'admin',
+    actorName: 'Admin',
+    label: 'Admin (system)',
+  };
+  await appendRow(cfg, TABS.AUDIT_LOG, [
+    genId('AUD'),
+    timestamp,
+    effective.role,
+    effective.actorId,
+    effective.actorName,
+    effective.label,
+    actionType,
+    module,
+    recordId,
+    summary,
+  ]);
+}
+
+export async function verifyStaffPinLogin(
+  staffId: string,
+  pin: string
+): Promise<{ staff_id: string; staff_name: string; role_title: string } | null> {
+  const cfg = getEnvConfig();
+  if (cfg.missingEnvVars.length > 0) return null;
+  await ensureSheetStructure(false);
+  const rows = await getTabRows(cfg, `${TABS.STAFF_ACCESS}!A1:I2000`);
+  const accounts = parseStaffAccessInternal(rows);
+  const targetId = str(staffId).toLowerCase();
+  const match = accounts.find(
+    (a) => a.staff_id.toLowerCase() === targetId && a.status === 'Active'
+  );
+  if (!match || !match.pin_hash) return null;
+  if (!verifyPinHash(pin, match.pin_hash)) return null;
+  return {
+    staff_id: match.staff_id,
+    staff_name: match.staff_name,
+    role_title: match.role_title,
+  };
+}
+
+export async function isStaffSessionActive(staffId: string): Promise<boolean> {
+  const cfg = getEnvConfig();
+  if (cfg.missingEnvVars.length > 0) return false;
+  try {
+    await ensureSheetStructure(false);
+    const rows = await getTabRows(cfg, `${TABS.STAFF_ACCESS}!A1:I2000`);
+    const accounts = parseStaffAccessInternal(rows);
+    const targetId = str(staffId).toLowerCase();
+    return accounts.some((a) => a.staff_id.toLowerCase() === targetId && a.status === 'Active');
+  } catch {
+    return false;
+  }
+}
+
+export interface StaffAccessInput {
+  staff_id: string;
+  staff_name: string;
+  role_title?: string;
+  pin?: string;
+  status?: StaffStatus;
+}
+
+export async function createStaffAccess(
+  input: StaffAccessInput,
+  actor?: ActorContext
+): Promise<StaffAccessAccount> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const staffId = str(input.staff_id).toUpperCase();
+  const staffName = str(input.staff_name);
+  const roleTitle = str(input.role_title) || 'Barista';
+  const pin = str(input.pin);
+  const status: StaffStatus = input.status === 'Inactive' ? 'Inactive' : 'Active';
+
+  if (!/^[A-Za-z0-9_-]{2,24}$/.test(staffId)) {
+    throw new Error('Staff ID must be 2–24 characters using letters, numbers, "-" or "_".');
+  }
+  if (!staffName) {
+    throw new Error('Staff name is required.');
+  }
+  if (!/^[A-Za-z0-9]{4,8}$/.test(pin)) {
+    throw new Error('PIN / Passcode must be 4–8 letters or digits (e.g., 1234 or 042581).');
+  }
+
+  const rows = await getTabRows(cfg, `${TABS.STAFF_ACCESS}!A1:I2000`);
+  const existing = parseStaffAccessInternal(rows);
+  if (existing.some((a) => a.staff_id.toLowerCase() === staffId.toLowerCase())) {
+    throw new Error(`Staff ID "${staffId}" already exists.`);
+  }
+
+  const now = new Date().toISOString();
+  const pinHash = hashPin(pin);
+  const createdBy = actorLabelOf(actor);
+  const row: StaffAccessInternalRow = {
+    id: genId('USR'),
+    staff_id: staffId,
+    staff_name: staffName,
+    role_title: roleTitle,
+    pin_hash: pinHash,
+    status,
+    created_at: now,
+    updated_at: now,
+    created_by: createdBy,
+  };
+
+  await appendRow(cfg, TABS.STAFF_ACCESS, [
+    row.id,
+    row.staff_id,
+    row.staff_name,
+    row.role_title,
+    row.pin_hash,
+    row.status,
+    row.created_at,
+    row.updated_at,
+    row.created_by,
+  ]);
+
+  return toPublicStaffAccess(row);
+}
+
+export async function updateStaffAccess(
+  id: string,
+  input: StaffAccessInput
+): Promise<StaffAccessAccount> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.STAFF_ACCESS}!A1:I2000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (rowIndex === -1) {
+    throw new Error('Staff access account not found.');
+  }
+  const allAccounts = parseStaffAccessInternal(rows);
+  const existing = allAccounts.find((a) => a.id === id);
+  if (!existing) {
+    throw new Error('Staff access account not found.');
+  }
+
+  const staffId = str(input.staff_id || existing.staff_id).toUpperCase();
+  const staffName = str(input.staff_name || existing.staff_name);
+  const roleTitle = str(input.role_title ?? existing.role_title) || 'Barista';
+  const newPin = str(input.pin);
+  const status: StaffStatus = input.status === 'Inactive' ? 'Inactive' : 'Active';
+
+  if (!/^[A-Za-z0-9_-]{2,24}$/.test(staffId)) {
+    throw new Error('Staff ID must be 2–24 characters using letters, numbers, "-" or "_".');
+  }
+  if (!staffName) {
+    throw new Error('Staff name is required.');
+  }
+  if (newPin && !/^[A-Za-z0-9]{4,8}$/.test(newPin)) {
+    throw new Error('PIN / Passcode must be 4–8 letters or digits (e.g., 1234 or 042581).');
+  }
+  if (
+    allAccounts.some(
+      (a) => a.id !== id && a.staff_id.toLowerCase() === staffId.toLowerCase()
+    )
+  ) {
+    throw new Error(`Staff ID "${staffId}" is already assigned to another staff member.`);
+  }
+
+  const now = new Date().toISOString();
+  const pinHash = newPin ? hashPin(newPin) : existing.pin_hash;
+  const updated: StaffAccessInternalRow = {
+    ...existing,
+    staff_id: staffId,
+    staff_name: staffName,
+    role_title: roleTitle,
+    pin_hash: pinHash,
+    status,
+    updated_at: now,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.STAFF_ACCESS}!A${sheetRowNum}:I${sheetRowNum}`, [
+    updated.id,
+    updated.staff_id,
+    updated.staff_name,
+    updated.role_title,
+    updated.pin_hash,
+    updated.status,
+    updated.created_at,
+    updated.updated_at,
+    updated.created_by,
+  ]);
+
+  return toPublicStaffAccess(updated);
+}
+
+export async function deleteStaffAccess(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await deleteRowById(cfg, TABS.STAFF_ACCESS, id);
 }
 
 export async function getConnectionStatus(): Promise<ConnectionStatus> {
@@ -909,7 +1337,7 @@ export async function getConnectionStatus(): Promise<ConnectionStatus> {
   }
 }
 
-export async function getWorkspaceData(): Promise<WorkspaceData> {
+export async function getWorkspaceData(role: UserRole = 'admin'): Promise<WorkspaceData> {
   const cfg = getEnvConfig();
   if (cfg.missingEnvVars.length > 0) {
     return {
@@ -933,22 +1361,74 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       purchases: [],
       creditPayments: [],
       cherryBatches: [],
+      cashBankEntries: [],
+      staffAccess: [],
+      auditLogs: [],
     };
   }
 
   try {
     const meta = await ensureSheetStructure(false);
+    if (role === 'staff') {
+      const staffRanges = [
+        `${TABS.SETTINGS}!A1:B50`,
+        `${TABS.INVENTORY}!A1:P5000`,
+        `${TABS.ENROLLMENTS}!A1:P5000`,
+        `${TABS.STOCK_MOVEMENTS}!A1:J10000`,
+        `${TABS.PURCHASES}!A1:U10000`,
+        `${TABS.CHERRY_BATCHES}!A1:AD5000`,
+      ]
+        .map((r) => `ranges=${encodeURIComponent(r)}`)
+        .join('&');
+
+      const batch = await sheetsFetch<BatchGetResponse>(cfg, `/values:batchGet?${staffRanges}`);
+      const vr = batch.valueRanges || [];
+      const parsedSettings = parseSettings(vr[0]?.values || []);
+
+      return {
+        status: {
+          configured: true,
+          connected: true,
+          missingEnvVars: [],
+          sheetId: cfg.sheetsId,
+          sheetTitle: meta.title,
+          serviceAccountEmail: cfg.clientEmail,
+          projectId: cfg.projectId,
+        },
+        settings: {
+          ...parsedSettings,
+          opening_cash_balance: 0,
+          opening_bank_balance: 0,
+        },
+        inventory: parseInventory(vr[1]?.values || []),
+        transactions: [],
+        enrollments: parseEnrollments(vr[2]?.values || []),
+        stockMovements: parseStockMovements(vr[3]?.values || []),
+        staffList: [],
+        salaryRecords: [],
+        purchases: parsePurchases(vr[4]?.values || []),
+        creditPayments: [],
+        cherryBatches: parseCherryBatches(vr[5]?.values || []),
+        cashBankEntries: [],
+        staffAccess: [],
+        auditLogs: [],
+      };
+    }
+
     const ranges = [
       `${TABS.SETTINGS}!A1:B50`,
-      `${TABS.INVENTORY}!A1:L5000`,
-      `${TABS.TRANSACTIONS}!A1:V10000`,
-      `${TABS.ENROLLMENTS}!A1:M5000`,
+      `${TABS.INVENTORY}!A1:P5000`,
+      `${TABS.TRANSACTIONS}!A1:Y10000`,
+      `${TABS.ENROLLMENTS}!A1:P5000`,
       `${TABS.STOCK_MOVEMENTS}!A1:J10000`,
       `${TABS.STAFF_LIST}!A1:H2000`,
       `${TABS.SALARY_RECORDS}!A1:T10000`,
-      `${TABS.PURCHASES}!A1:R10000`,
+      `${TABS.PURCHASES}!A1:U10000`,
       `${TABS.CREDIT_PAYMENTS}!A1:M10000`,
-      `${TABS.CHERRY_BATCHES}!A1:AA5000`,
+      `${TABS.CHERRY_BATCHES}!A1:AD5000`,
+      `${TABS.CASH_BANK_LEDGER}!A1:H5000`,
+      `${TABS.STAFF_ACCESS}!A1:I2000`,
+      `${TABS.AUDIT_LOG}!A1:J10000`,
     ]
       .map((r) => `ranges=${encodeURIComponent(r)}`)
       .join('&');
@@ -976,6 +1456,9 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       purchases: parsePurchases(vr[7]?.values || []),
       creditPayments: parseCreditPayments(vr[8]?.values || []),
       cherryBatches: parseCherryBatches(vr[9]?.values || []),
+      cashBankEntries: parseCashBankEntries(vr[10]?.values || []),
+      staffAccess: parseStaffAccessInternal(vr[11]?.values || []).map(toPublicStaffAccess),
+      auditLogs: parseAuditLogs(vr[12]?.values || []),
     };
   } catch (err) {
     return {
@@ -999,6 +1482,9 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       purchases: [],
       creditPayments: [],
       cherryBatches: [],
+      cashBankEntries: [],
+      staffAccess: [],
+      auditLogs: [],
     };
   }
 }
@@ -1103,6 +1589,14 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
   const rawWorkingDays =
     input.working_days !== undefined ? num(input.working_days) : existing.working_days ?? 26;
   const workingDays = Math.min(31, Math.max(1, Math.round(rawWorkingDays || 26)));
+  const openingCashBalance =
+    input.opening_cash_balance !== undefined && Number.isFinite(Number(input.opening_cash_balance))
+      ? Number(Number(input.opening_cash_balance).toFixed(2))
+      : existing.opening_cash_balance ?? 0;
+  const openingBankBalance =
+    input.opening_bank_balance !== undefined && Number.isFinite(Number(input.opening_bank_balance))
+      ? Number(Number(input.opening_bank_balance).toFixed(2))
+      : existing.opening_bank_balance ?? 0;
 
   if (!fyLabel || !/^\d{4}-\d{2}-\d{2}$/.test(fyStart) || !/^\d{4}-\d{2}-\d{2}$/.test(fyEnd)) {
     throw new Error('Please provide a valid Financial Year label and YYYY-MM-DD start/end dates.');
@@ -1111,7 +1605,7 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
     throw new Error('Financial Year end date must be after start date.');
   }
 
-  await sheetsFetch(cfg, `/values/${encodeURIComponent(`${TABS.SETTINGS}!A1:B7`)}?valueInputOption=RAW`, {
+  await sheetsFetch(cfg, `/values/${encodeURIComponent(`${TABS.SETTINGS}!A1:B9`)}?valueInputOption=RAW`, {
     method: 'PUT',
     body: JSON.stringify({
       values: [
@@ -1122,6 +1616,8 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
         ['currency', currency],
         ['business_name', businessName],
         ['working_days', workingDays],
+        ['opening_cash_balance', openingCashBalance],
+        ['opening_bank_balance', openingBankBalance],
       ],
     }),
   });
@@ -1133,6 +1629,8 @@ export async function updateSettings(input: FinancialYearSettings): Promise<Fina
     currency,
     business_name: businessName,
     working_days: workingDays,
+    opening_cash_balance: openingCashBalance,
+    opening_bank_balance: openingBankBalance,
   };
 }
 
@@ -1149,7 +1647,10 @@ export interface InventoryInput {
   expiry_date?: string;
 }
 
-export async function createInventoryItem(input: InventoryInput): Promise<InventoryItem> {
+export async function createInventoryItem(
+  input: InventoryInput,
+  actor?: ActorContext
+): Promise<InventoryItem> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
@@ -1158,6 +1659,7 @@ export async function createInventoryItem(input: InventoryInput): Promise<Invent
 
   const now = new Date().toISOString();
   const today = now.slice(0, 10);
+  const actorLabel = actorLabelOf(actor);
   const item: InventoryItem = {
     id: genId('INV'),
     item_name: itemName,
@@ -1171,6 +1673,10 @@ export async function createInventoryItem(input: InventoryInput): Promise<Invent
     roast_date: str(input.roast_date),
     expiry_date: str(input.expiry_date),
     updated_at: now,
+    created_by: actorLabel,
+    created_at: now,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.INVENTORY, [
@@ -1186,6 +1692,10 @@ export async function createInventoryItem(input: InventoryInput): Promise<Invent
     item.roast_date,
     item.expiry_date,
     item.updated_at,
+    item.created_by,
+    item.created_at,
+    item.last_edited_by,
+    item.last_edited_at,
   ]);
 
   if (item.current_stock > 0) {
@@ -1203,22 +1713,38 @@ export async function createInventoryItem(input: InventoryInput): Promise<Invent
     ]);
   }
 
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Inventory',
+    item.id,
+    `Added ${item.item_name} (${item.category}, stock: ${item.current_stock})`,
+    now
+  );
+
   return item;
 }
 
-export async function updateInventoryItem(id: string, input: InventoryInput): Promise<InventoryItem> {
+export async function updateInventoryItem(
+  id: string,
+  input: InventoryInput,
+  actor?: ActorContext
+): Promise<InventoryItem> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const rows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
   const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (rowIndex === -1) throw new Error('Inventory item not found.');
 
-  const prevStock = num(rows[rowIndex][6]);
+  const existing = parseInventory([TAB_HEADERS[TABS.INVENTORY], rows[rowIndex]])[0];
+  const prevStock = existing.current_stock;
   const itemName = str(input.item_name);
   if (!itemName) throw new Error('Item name is required.');
 
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
   const item: InventoryItem = {
     id,
     item_name: itemName,
@@ -1232,10 +1758,14 @@ export async function updateInventoryItem(id: string, input: InventoryInput): Pr
     roast_date: str(input.roast_date),
     expiry_date: str(input.expiry_date),
     updated_at: now,
+    created_by: existing.created_by || actorLabel,
+    created_at: existing.created_at || existing.updated_at || now,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
   };
 
   const sheetRowNum = rowIndex + 1;
-  await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+  await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
     item.id,
     item.item_name,
     item.category,
@@ -1248,6 +1778,10 @@ export async function updateInventoryItem(id: string, input: InventoryInput): Pr
     item.roast_date,
     item.expiry_date,
     item.updated_at,
+    item.created_by,
+    item.created_at,
+    item.last_edited_by,
+    item.last_edited_at,
   ]);
 
   const diff = item.current_stock - prevStock;
@@ -1266,17 +1800,28 @@ export async function updateInventoryItem(id: string, input: InventoryInput): Pr
     ]);
   }
 
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Inventory',
+    item.id,
+    `Updated ${item.item_name} (stock: ${prevStock} -> ${item.current_stock})`,
+    now
+  );
+
   return item;
 }
 
 export async function adjustInventoryStock(
   id: string,
-  input: { mode: 'add' | 'subtract' | 'set'; quantity: number; notes?: string; date?: string }
+  input: { mode: 'add' | 'subtract' | 'set'; quantity: number; notes?: string; date?: string },
+  actor?: ActorContext
 ): Promise<InventoryItem> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const rows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
   const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (rowIndex === -1) throw new Error('Inventory item not found.');
 
@@ -1297,15 +1842,20 @@ export async function adjustInventoryStock(
 
   const diff = nextStock - existing.current_stock;
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
   const moveDate = str(input.date) || now.slice(0, 10);
   const updated: InventoryItem = {
     ...existing,
     current_stock: nextStock,
     updated_at: now,
+    created_by: existing.created_by || actorLabel,
+    created_at: existing.created_at || existing.updated_at || now,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
   };
 
   const sheetRowNum = rowIndex + 1;
-  await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+  await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
     updated.id,
     updated.item_name,
     updated.category,
@@ -1318,6 +1868,10 @@ export async function adjustInventoryStock(
     updated.roast_date,
     updated.expiry_date,
     updated.updated_at,
+    updated.created_by,
+    updated.created_at,
+    updated.last_edited_by,
+    updated.last_edited_at,
   ]);
 
   if (diff !== 0) {
@@ -1335,12 +1889,36 @@ export async function adjustInventoryStock(
     ]);
   }
 
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Inventory',
+    updated.id,
+    `Adjusted stock for ${updated.item_name}: ${existing.current_stock} -> ${updated.current_stock}`,
+    now
+  );
+
   return updated;
 }
 
-export async function deleteInventoryItem(id: string): Promise<void> {
+export async function deleteInventoryItem(id: string, actor?: ActorContext): Promise<void> {
   const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+  const rows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:D5000`);
+  const row = rows.find((r, idx) => idx > 0 && str(r[0]) === id);
+  const label = row ? `${str(row[1])} (${str(row[2])})` : id;
+
   await deleteRowById(cfg, TABS.INVENTORY, id);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Deleted',
+    'Inventory',
+    id,
+    `Deleted inventory SKU ${label}`
+  );
 }
 
 export interface TransactionInput {
@@ -1365,7 +1943,10 @@ export interface TransactionInput {
   fy_label?: string;
 }
 
-export async function createTransaction(input: TransactionInput): Promise<Transaction> {
+export async function createTransaction(
+  input: TransactionInput,
+  actor?: ActorContext
+): Promise<Transaction> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
@@ -1433,12 +2014,13 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
   }
 
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
   const txId = genId('TXN');
   let itemId = str(input.item_id);
   let itemName = '';
 
   if (itemId) {
-    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
     const rowIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === itemId);
     if (rowIndex === -1) {
       throw new Error('Selected inventory item was not found.');
@@ -1474,7 +2056,7 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
         const nextPurchasePrice =
           type === 'Expense' && unitPrice > 0 ? unitPrice : item.purchase_price;
         const sheetRowNum = rowIndex + 1;
-        await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+        await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
           item.id,
           item.item_name,
           item.category,
@@ -1486,6 +2068,10 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
           item.roast_batch,
           item.roast_date,
           item.expiry_date,
+          now,
+          item.created_by || actorLabel,
+          item.created_at || item.updated_at || now,
+          actorLabel,
           now,
         ]);
 
@@ -1530,6 +2116,9 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
     paid_amount: paidAmount,
     due_amount: dueAmount,
     fy_label: fyLabel,
+    created_by: actorLabel,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.TRANSACTIONS, [
@@ -1555,14 +2144,232 @@ export async function createTransaction(input: TransactionInput): Promise<Transa
     tx.paid_amount ?? tx.amount,
     tx.due_amount ?? 0,
     tx.fy_label || '',
+    tx.created_by || '',
+    tx.last_edited_by || '',
+    tx.last_edited_at || '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Sales',
+    tx.id,
+    `${tx.type}: ${tx.description} (${tx.amount}, ${tx.payment_method}${tx.party_name ? `, ${tx.party_name}` : ''})`,
+    now
+  );
 
   return tx;
 }
 
-export async function deleteTransaction(id: string): Promise<void> {
+export async function updateTransaction(
+  id: string,
+  input: Partial<TransactionInput>,
+  actor?: ActorContext
+): Promise<Transaction> {
   const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:Y10000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (rowIndex === -1) {
+    throw new Error('Transaction record not found.');
+  }
+
+  const existing = parseTransactions([TAB_HEADERS[TABS.TRANSACTIONS], rows[rowIndex]])[0];
+  const protectedCategories = new Set([
+    'Staff Salary / Payroll',
+    'Red Cherry Expenses',
+    'Inventory / Stock Purchases',
+    'Inventory Purchase',
+    'Course Fee',
+  ]);
+  if (protectedCategories.has(existing.category)) {
+    throw new Error(
+      `Transactions in category "${existing.category}" are synced automatically and must be edited in their source module.`
+    );
+  }
+
+  const date = str(input.date) || existing.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Transaction date must be in YYYY-MM-DD format.');
+  }
+
+  const amount = input.amount !== undefined ? num(input.amount) : existing.amount;
+  if (amount <= 0) {
+    throw new Error('Amount must be greater than zero.');
+  }
+
+  const quantity = input.quantity !== undefined ? Math.max(0, num(input.quantity)) : existing.quantity;
+  const unitPrice =
+    input.unit_price !== undefined ? Math.max(0, num(input.unit_price)) : existing.unit_price;
+  const businessLine = input.business_line || existing.business_line;
+  const category = input.category !== undefined ? str(input.category) || existing.category : existing.category;
+  const description =
+    input.description !== undefined ? str(input.description) || existing.description : existing.description;
+  const paymentMethod = str(input.payment_method) || existing.payment_method || 'Cash';
+  const notes = input.notes !== undefined ? str(input.notes) : existing.notes;
+  const partyName = input.party_name !== undefined ? str(input.party_name) : existing.party_name || '';
+  const partyPhone = input.party_phone !== undefined ? str(input.party_phone) : existing.party_phone || '';
+
+  const isCreditEligibleSale =
+    existing.type === 'Income' &&
+    (businessLine === 'Coffee Beans' || businessLine === 'Gadgets & Machines');
+
+  let paidAmount = amount;
+  let dueAmount = 0;
+  let paymentStatus: CreditStatus = 'Paid';
+
+  if (isCreditEligibleSale) {
+    if (input.payment_status === 'Due') {
+      paidAmount = 0;
+    } else if (input.paid_amount !== undefined) {
+      paidAmount = num(input.paid_amount);
+    } else if (existing.paid_amount !== undefined) {
+      paidAmount = Math.min(amount, existing.paid_amount);
+    }
+    if (paidAmount < 0 || paidAmount > amount) {
+      throw new Error('Amount paid must be between 0 and the total sale amount.');
+    }
+    dueAmount = Math.max(0, Number((amount - paidAmount).toFixed(2)));
+    paidAmount = Number((amount - dueAmount).toFixed(2));
+    paymentStatus = dueAmount === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Due';
+
+    if (dueAmount > 0 && !partyName) {
+      throw new Error('Party / Customer Name is required when remaining due is greater than zero.');
+    }
+  }
+
+  const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
+
+  // Sync inventory difference if this Income sale was linked to an inventory SKU and quantity changed
+  if (existing.type === 'Income' && existing.item_id && quantity !== existing.quantity) {
+    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
+    const invIdx = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === existing.item_id);
+    if (invIdx !== -1) {
+      const invItem = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[invIdx]])[0];
+      const deltaQty = quantity - existing.quantity; // positive = sold more => subtract stock
+      const nextStock = invItem.current_stock - deltaQty;
+      if (nextStock < 0) {
+        throw new Error(
+          `Insufficient stock for ${invItem.item_name} (available: ${invItem.current_stock}, extra requested: ${deltaQty}).`
+        );
+      }
+      const invRowNum = invIdx + 1;
+      await updateRow(cfg, `${TABS.INVENTORY}!A${invRowNum}:P${invRowNum}`, [
+        invItem.id,
+        invItem.item_name,
+        invItem.category,
+        invItem.unit_size,
+        invItem.purchase_price,
+        invItem.selling_price,
+        nextStock,
+        invItem.low_stock_alert,
+        invItem.roast_batch,
+        invItem.roast_date,
+        invItem.expiry_date,
+        now,
+        invItem.created_by || actorLabel,
+        invItem.created_at || invItem.updated_at || now,
+        actorLabel,
+        now,
+      ]);
+      await appendRow(cfg, TABS.STOCK_MOVEMENTS, [
+        genId('STK'),
+        date,
+        invItem.id,
+        invItem.item_name,
+        'Adjustment',
+        -deltaQty,
+        nextStock,
+        existing.id,
+        `Sale edited: ${description}`,
+        now,
+      ]);
+    }
+  }
+
+  const updated: Transaction = {
+    ...existing,
+    date,
+    business_line: businessLine,
+    category,
+    description,
+    quantity,
+    unit_price: unitPrice,
+    amount,
+    payment_method: paymentMethod,
+    notes,
+    party_name: partyName,
+    party_phone: partyPhone,
+    payment_status: paymentStatus,
+    paid_amount: paidAmount,
+    due_amount: dueAmount,
+    created_by: existing.created_by || actorLabel,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.TRANSACTIONS}!A${sheetRowNum}:Y${sheetRowNum}`, [
+    updated.id,
+    updated.date,
+    updated.type,
+    updated.business_line,
+    updated.category,
+    updated.description,
+    updated.item_id,
+    updated.item_name,
+    updated.quantity,
+    updated.unit_price,
+    updated.amount,
+    updated.student_name,
+    updated.course_name,
+    updated.payment_method,
+    updated.notes,
+    updated.created_at,
+    updated.party_name || '',
+    updated.party_phone || '',
+    updated.payment_status || 'Paid',
+    updated.paid_amount ?? updated.amount,
+    updated.due_amount ?? 0,
+    updated.fy_label || '',
+    updated.created_by || '',
+    updated.last_edited_by || '',
+    updated.last_edited_at || '',
+  ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Sales',
+    updated.id,
+    `Edited ${updated.type}: ${updated.description} (${existing.amount} -> ${updated.amount})`,
+    now
+  );
+
+  return updated;
+}
+
+export async function deleteTransaction(id: string, actor?: ActorContext): Promise<void> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+  const rows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:K10000`);
+  const row = rows.find((r, idx) => idx > 0 && str(r[0]) === id);
+  const summary = row ? `${str(row[2])}: ${str(row[5])} (${num(row[10])})` : id;
+
   await deleteRowById(cfg, TABS.TRANSACTIONS, id);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Deleted',
+    'Sales',
+    id,
+    `Deleted ${summary}`
+  );
 }
 
 export interface EnrollmentInput {
@@ -1577,7 +2384,10 @@ export interface EnrollmentInput {
   notes?: string;
 }
 
-export async function createEnrollment(input: EnrollmentInput): Promise<Enrollment> {
+export async function createEnrollment(
+  input: EnrollmentInput,
+  actor?: ActorContext
+): Promise<Enrollment> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
@@ -1598,7 +2408,7 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     throw new Error('Initial paid amount cannot exceed total course fee.');
   }
 
-  const existingRows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:M5000`);
+  const existingRows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:P5000`);
   const existingEnrollments = parseEnrollments(existingRows);
   const batchKey = batchTiming.trim().toLowerCase();
   const maxSerialInBatch = existingEnrollments
@@ -1610,6 +2420,7 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
   const status: EnrollmentStatus =
     balanceDue === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Pending';
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
   const enrollment: Enrollment = {
     id: genId('ENR'),
@@ -1625,6 +2436,9 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     status,
     notes: str(input.notes),
     created_at: now,
+    created_by: actorLabel,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.ENROLLMENTS, [
@@ -1641,6 +2455,9 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     enrollment.created_at,
     enrollment.batch_timing,
     enrollment.batch_serial,
+    enrollment.created_by,
+    enrollment.last_edited_by,
+    enrollment.last_edited_at,
   ]);
 
   if (paidAmount > 0) {
@@ -1661,20 +2478,149 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
       str(input.payment_method) || 'Cash',
       `Enrollment ${enrollment.id} · ${batchTiming} (#${batchSerial})`,
       now,
+      '',
+      '',
+      'Paid',
+      paidAmount,
+      0,
+      '',
+      actorLabel,
+      '',
+      '',
     ]);
   }
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Course Enrollment',
+    enrollment.id,
+    `Enrolled ${studentName} in ${courseName} (${batchTiming} #${batchSerial}, fee: ${totalFee}, paid: ${paidAmount})`,
+    now
+  );
 
   return enrollment;
 }
 
-export async function recordEnrollmentPayment(
+export async function updateEnrollment(
   id: string,
-  input: { date: string; amount: number; payment_method?: string; notes?: string }
+  input: {
+    enrollment_date?: string;
+    student_name?: string;
+    phone?: string;
+    course_name?: string;
+    batch_timing?: string;
+    total_fee?: number;
+    notes?: string;
+  },
+  actor?: ActorContext
 ): Promise<Enrollment> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:M5000`);
+  const rows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:P5000`);
+  const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (rowIndex === -1) throw new Error('Student enrollment not found.');
+
+  const allEnrollments = parseEnrollments(rows);
+  const existing = allEnrollments.find((e) => e.id === id);
+  if (!existing) throw new Error('Student enrollment not found.');
+
+  const enrollmentDate = str(input.enrollment_date) || existing.enrollment_date;
+  const studentName = str(input.student_name) || existing.student_name;
+  const courseName = str(input.course_name) || existing.course_name;
+  const phone = input.phone !== undefined ? str(input.phone) : existing.phone;
+  const batchTiming = str(input.batch_timing) || existing.batch_timing || '11:00 AM – 1:00 PM';
+  const totalFee = input.total_fee !== undefined ? num(input.total_fee) : existing.total_fee;
+  const notes = input.notes !== undefined ? str(input.notes) : existing.notes;
+
+  if (!studentName || !courseName) {
+    throw new Error('Student name and course name are required.');
+  }
+  if (totalFee <= 0) {
+    throw new Error('Total course fee must be greater than zero.');
+  }
+  if (totalFee < existing.paid_amount) {
+    throw new Error(
+      `Total course fee (${totalFee}) cannot be less than already collected amount (${existing.paid_amount}).`
+    );
+  }
+
+  let batchSerial = existing.batch_serial;
+  if (batchTiming.trim().toLowerCase() !== existing.batch_timing.trim().toLowerCase()) {
+    const targetKey = batchTiming.trim().toLowerCase();
+    const maxSerial = allEnrollments
+      .filter((e) => e.id !== id && e.batch_timing.trim().toLowerCase() === targetKey)
+      .reduce((max, e) => Math.max(max, e.batch_serial || 0), 0);
+    batchSerial = maxSerial + 1;
+  }
+
+  const balanceDue = Number((totalFee - existing.paid_amount).toFixed(2));
+  const status: EnrollmentStatus =
+    balanceDue === 0 ? 'Paid' : existing.paid_amount > 0 ? 'Partial' : 'Pending';
+  const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
+
+  const updated: Enrollment = {
+    ...existing,
+    enrollment_date: enrollmentDate,
+    student_name: studentName,
+    phone,
+    course_name: courseName,
+    batch_timing: batchTiming,
+    batch_serial: batchSerial,
+    total_fee: totalFee,
+    balance_due: balanceDue,
+    status,
+    notes,
+    created_by: existing.created_by || actorLabel,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
+  };
+
+  const sheetRowNum = rowIndex + 1;
+  await updateRow(cfg, `${TABS.ENROLLMENTS}!A${sheetRowNum}:P${sheetRowNum}`, [
+    updated.id,
+    updated.enrollment_date,
+    updated.student_name,
+    updated.phone,
+    updated.course_name,
+    updated.total_fee,
+    updated.paid_amount,
+    updated.balance_due,
+    updated.status,
+    updated.notes,
+    updated.created_at,
+    updated.batch_timing,
+    updated.batch_serial,
+    updated.created_by || '',
+    updated.last_edited_by || '',
+    updated.last_edited_at || '',
+  ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Course Enrollment',
+    updated.id,
+    `Updated enrollment for ${updated.student_name} (${updated.course_name}, ${updated.batch_timing} #${updated.batch_serial})`,
+    now
+  );
+
+  return updated;
+}
+
+export async function recordEnrollmentPayment(
+  id: string,
+  input: { date: string; amount: number; payment_method?: string; notes?: string },
+  actor?: ActorContext
+): Promise<Enrollment> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const rows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:P5000`);
   const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (rowIndex === -1) throw new Error('Student enrollment not found.');
 
@@ -1696,16 +2642,20 @@ export async function recordEnrollmentPayment(
   const nextBalance = existing.total_fee - nextPaid;
   const nextStatus: EnrollmentStatus = nextBalance === 0 ? 'Paid' : 'Partial';
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
   const updated: Enrollment = {
     ...existing,
     paid_amount: nextPaid,
     balance_due: nextBalance,
     status: nextStatus,
+    created_by: existing.created_by || actorLabel,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
   };
 
   const sheetRowNum = rowIndex + 1;
-  await updateRow(cfg, `${TABS.ENROLLMENTS}!A${sheetRowNum}:M${sheetRowNum}`, [
+  await updateRow(cfg, `${TABS.ENROLLMENTS}!A${sheetRowNum}:P${sheetRowNum}`, [
     updated.id,
     updated.enrollment_date,
     updated.student_name,
@@ -1719,6 +2669,9 @@ export async function recordEnrollmentPayment(
     updated.created_at,
     updated.batch_timing,
     updated.batch_serial,
+    updated.created_by || '',
+    updated.last_edited_by || '',
+    updated.last_edited_at || '',
   ]);
 
   await appendRow(cfg, TABS.TRANSACTIONS, [
@@ -1738,7 +2691,26 @@ export async function recordEnrollmentPayment(
     str(input.payment_method) || 'Cash',
     str(input.notes) || `Fee installment for ${updated.id} (${updated.batch_timing} #${updated.batch_serial})`,
     now,
+    '',
+    '',
+    'Paid',
+    amount,
+    0,
+    '',
+    actorLabel,
+    '',
+    '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Course Enrollment',
+    updated.id,
+    `Collected fee installment ${amount} for ${updated.student_name} (${updated.batch_timing} #${updated.batch_serial})`,
+    now
+  );
 
   return updated;
 }
@@ -1866,13 +2838,101 @@ export interface SalaryRecordInput {
   notes?: string;
 }
 
+function normalizeSalaryRecordType(raw: unknown): SalaryRecordType {
+  const s = str(raw);
+  if (s === 'Advance') return 'Advance';
+  if (s === 'Overtime Bonus') return 'Overtime Bonus';
+  return 'Salary';
+}
+
+function buildSalaryTransactionRow(params: {
+  txId: string;
+  date: string;
+  businessLine: BusinessLine;
+  recordType: SalaryRecordType;
+  staffName: string;
+  staffRole: string;
+  month: string;
+  salaryId: string;
+  leaveDeduction: number;
+  overtimeBonus: number;
+  netPaid: number;
+  paymentMethod: string;
+  notes: string;
+  createdAt: string;
+  fyLabel: string;
+}): (string | number)[] {
+  const {
+    txId,
+    date,
+    businessLine,
+    recordType,
+    staffName,
+    staffRole,
+    month,
+    salaryId,
+    leaveDeduction,
+    overtimeBonus,
+    netPaid,
+    paymentMethod,
+    notes,
+    createdAt,
+    fyLabel,
+  } = params;
+
+  const txDescription =
+    recordType === 'Advance'
+      ? `Salary Advance — ${staffName} (${month})`
+      : recordType === 'Overtime Bonus'
+      ? `Overtime Bonus — ${staffName} (${month})`
+      : `Salary Payout — ${staffName} (${month})`;
+
+  const txNotesParts = [
+    `Ref: ${salaryId}`,
+    leaveDeduction > 0 ? `Leave -${leaveDeduction}` : '',
+    overtimeBonus > 0 ? `OT +${overtimeBonus}` : '',
+    notes,
+  ].filter(Boolean);
+
+  return [
+    txId,
+    date,
+    'Expense',
+    businessLine,
+    'Staff Salary / Payroll',
+    txDescription,
+    '',
+    '',
+    1,
+    netPaid,
+    netPaid,
+    staffName,
+    staffRole,
+    paymentMethod,
+    txNotesParts.join(' · '),
+    createdAt,
+    staffName,
+    '',
+    'Paid',
+    netPaid,
+    0,
+    fyLabel,
+  ];
+}
+
 export async function createSalaryRecord(input: SalaryRecordInput): Promise<SalaryRecord> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
+  const settings = parseSettings(await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`));
   const date = str(input.date) || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new Error('Payout date must be in YYYY-MM-DD format.');
+  }
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Payout date (${date}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
   }
 
   const month = str(input.month) || date.slice(0, 7);
@@ -1888,19 +2948,32 @@ export async function createSalaryRecord(input: SalaryRecordInput): Promise<Sala
   }
 
   const staff = parseStaffList([TAB_HEADERS[TABS.STAFF_LIST], staffRow])[0];
-  const recordType: SalaryRecordType = input.record_type === 'Advance' ? 'Advance' : 'Salary';
-  const netPaid = Math.max(0, num(input.net_paid));
+  const recordType = normalizeSalaryRecordType(input.record_type);
+  const netPaid = Number(Math.max(0, num(input.net_paid)).toFixed(2));
 
   const workingDays = Math.min(31, Math.max(1, Math.round(num(input.working_days) || 26)));
-  const absentDays = recordType === 'Advance' ? 0 : Math.max(0, num(input.absent_days));
-  const leaveDeduction = recordType === 'Advance' ? 0 : Math.max(0, num(input.leave_deduction));
+  const absentDays = recordType === 'Salary' ? Math.max(0, num(input.absent_days)) : 0;
+  const leaveDeduction =
+    recordType === 'Salary' ? Number(Math.max(0, num(input.leave_deduction)).toFixed(2)) : 0;
   const overtimeHours = recordType === 'Advance' ? 0 : Math.max(0, num(input.overtime_hours));
-  const overtimeBonus = recordType === 'Advance' ? 0 : Math.max(0, num(input.overtime_bonus));
+  const overtimeBonus =
+    recordType === 'Advance'
+      ? 0
+      : recordType === 'Overtime Bonus'
+      ? netPaid
+      : Number(Math.max(0, num(input.overtime_bonus)).toFixed(2));
   const advanceTaken =
-    recordType === 'Advance' ? netPaid : Math.max(0, num(input.advance_taken));
+    recordType === 'Advance'
+      ? netPaid
+      : recordType === 'Overtime Bonus'
+      ? 0
+      : Number(Math.max(0, num(input.advance_taken)).toFixed(2));
 
   if (recordType === 'Advance' && netPaid <= 0) {
     throw new Error('Advance amount must be greater than zero.');
+  }
+  if (recordType === 'Overtime Bonus' && netPaid <= 0) {
+    throw new Error('Overtime bonus amount must be greater than zero.');
   }
   if (recordType === 'Salary' && netPaid <= 0 && advanceTaken <= 0 && leaveDeduction <= 0) {
     throw new Error('Amount paid must be greater than zero.');
@@ -1915,42 +2988,34 @@ export async function createSalaryRecord(input: SalaryRecordInput): Promise<Sala
       : 'General Operations';
 
   const paymentMethod = str(input.payment_method) || 'Cash';
-  const fyLabel = str(input.fy_label) || DEFAULT_SETTINGS.fy_label;
+  const fyLabel = settings.fy_label || str(input.fy_label) || DEFAULT_SETTINGS.fy_label;
+  const notes = str(input.notes);
   const now = new Date().toISOString();
   const salaryId = genId('SAL');
   const txId = netPaid > 0 ? genId('TXN') : '';
 
   if (netPaid > 0) {
-    const txDescription =
-      recordType === 'Advance'
-        ? `Salary Advance — ${staff.staff_name} (${month})`
-        : `Salary Payout — ${staff.staff_name} (${month})`;
-
-    const txNotesParts = [
-      `Ref: ${salaryId}`,
-      leaveDeduction > 0 ? `Leave -${leaveDeduction}` : '',
-      overtimeBonus > 0 ? `OT +${overtimeBonus}` : '',
-      str(input.notes),
-    ].filter(Boolean);
-
-    await appendRow(cfg, TABS.TRANSACTIONS, [
-      txId,
-      date,
-      'Expense',
-      businessLine,
-      'Salaries',
-      txDescription,
-      '',
-      '',
-      1,
-      netPaid,
-      netPaid,
-      staff.staff_name,
-      staff.role,
-      paymentMethod,
-      txNotesParts.join(' · '),
-      now,
-    ]);
+    await appendRow(
+      cfg,
+      TABS.TRANSACTIONS,
+      buildSalaryTransactionRow({
+        txId,
+        date,
+        businessLine,
+        recordType,
+        staffName: staff.staff_name,
+        staffRole: staff.role,
+        month,
+        salaryId,
+        leaveDeduction,
+        overtimeBonus,
+        netPaid,
+        paymentMethod,
+        notes,
+        createdAt: now,
+        fyLabel,
+      })
+    );
   }
 
   const record: SalaryRecord = {
@@ -1971,7 +3036,7 @@ export async function createSalaryRecord(input: SalaryRecordInput): Promise<Sala
     net_paid: netPaid,
     business_line: businessLine,
     payment_method: paymentMethod,
-    notes: str(input.notes),
+    notes,
     transaction_id: txId,
     created_at: now,
   };
@@ -2000,6 +3065,222 @@ export async function createSalaryRecord(input: SalaryRecordInput): Promise<Sala
   ]);
 
   return record;
+}
+
+export async function updateSalaryRecord(
+  id: string,
+  input: SalaryRecordInput
+): Promise<SalaryRecord> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const salRows = await getTabRows(cfg, `${TABS.SALARY_RECORDS}!A1:T10000`);
+  const salRowIndex = salRows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
+  if (salRowIndex === -1) {
+    throw new Error(`Salary record ${id} was not found.`);
+  }
+  const existing = parseSalaryRecords([TAB_HEADERS[TABS.SALARY_RECORDS], salRows[salRowIndex]])[0];
+
+  const settings = parseSettings(await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`));
+  const date = str(input.date) || existing.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error('Payout date must be in YYYY-MM-DD format.');
+  }
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Payout date (${date}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
+  }
+
+  const month = str(input.month) || existing.month || date.slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    throw new Error('Salary month must be in YYYY-MM format.');
+  }
+
+  const staffId = str(input.staff_id) || existing.staff_id;
+  const staffRows = await getTabRows(cfg, `${TABS.STAFF_LIST}!A1:H2000`);
+  const staffRow = staffRows.find((r, idx) => idx > 0 && str(r[0]) === staffId);
+  const staff = staffRow ? parseStaffList([TAB_HEADERS[TABS.STAFF_LIST], staffRow])[0] : null;
+  const staffName = staff?.staff_name || existing.staff_name;
+  const staffRole = staff?.role || 'Staff';
+  const baseSalary = staff?.monthly_base_salary ?? existing.base_salary;
+
+  const recordType = normalizeSalaryRecordType(input.record_type || existing.record_type);
+  const netPaid = Number(Math.max(0, num(input.net_paid)).toFixed(2));
+  const workingDays = Math.min(31, Math.max(1, Math.round(num(input.working_days) || existing.working_days || 26)));
+  const absentDays = recordType === 'Salary' ? Math.max(0, num(input.absent_days)) : 0;
+  const leaveDeduction =
+    recordType === 'Salary' ? Number(Math.max(0, num(input.leave_deduction)).toFixed(2)) : 0;
+  const overtimeHours = recordType === 'Advance' ? 0 : Math.max(0, num(input.overtime_hours));
+  const overtimeBonus =
+    recordType === 'Advance'
+      ? 0
+      : recordType === 'Overtime Bonus'
+      ? netPaid
+      : Number(Math.max(0, num(input.overtime_bonus)).toFixed(2));
+  const advanceTaken =
+    recordType === 'Advance'
+      ? netPaid
+      : recordType === 'Overtime Bonus'
+      ? 0
+      : Number(Math.max(0, num(input.advance_taken)).toFixed(2));
+
+  if (recordType === 'Advance' && netPaid <= 0) {
+    throw new Error('Advance amount must be greater than zero.');
+  }
+  if (recordType === 'Overtime Bonus' && netPaid <= 0) {
+    throw new Error('Overtime bonus amount must be greater than zero.');
+  }
+  if (recordType === 'Salary' && netPaid <= 0 && advanceTaken <= 0 && leaveDeduction <= 0) {
+    throw new Error('Amount paid must be greater than zero.');
+  }
+
+  const businessLine: BusinessLine =
+    input.business_line === 'Barista Institute' ||
+    input.business_line === 'Coffee Beans' ||
+    input.business_line === 'Gadgets & Machines' ||
+    input.business_line === 'General Operations'
+      ? input.business_line
+      : existing.business_line;
+
+  const paymentMethod = str(input.payment_method) || existing.payment_method || 'Cash';
+  const fyLabel = settings.fy_label || existing.fy_label || DEFAULT_SETTINGS.fy_label;
+  const notes = input.notes !== undefined ? str(input.notes) : existing.notes;
+  const now = new Date().toISOString();
+
+  let txId = existing.transaction_id;
+  if (netPaid > 0) {
+    if (txId) {
+      const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:V10000`);
+      const txIndex = txRows.findIndex((r, idx) => idx > 0 && str(r[0]) === txId);
+      if (txIndex !== -1) {
+        const txRowNum = txIndex + 1;
+        await updateRow(
+          cfg,
+          `${TABS.TRANSACTIONS}!A${txRowNum}:V${txRowNum}`,
+          buildSalaryTransactionRow({
+            txId,
+            date,
+            businessLine,
+            recordType,
+            staffName,
+            staffRole,
+            month,
+            salaryId: existing.id,
+            leaveDeduction,
+            overtimeBonus,
+            netPaid,
+            paymentMethod,
+            notes,
+            createdAt: str(txRows[txIndex][15]) || existing.created_at || now,
+            fyLabel,
+          })
+        );
+      } else {
+        txId = genId('TXN');
+        await appendRow(
+          cfg,
+          TABS.TRANSACTIONS,
+          buildSalaryTransactionRow({
+            txId,
+            date,
+            businessLine,
+            recordType,
+            staffName,
+            staffRole,
+            month,
+            salaryId: existing.id,
+            leaveDeduction,
+            overtimeBonus,
+            netPaid,
+            paymentMethod,
+            notes,
+            createdAt: now,
+            fyLabel,
+          })
+        );
+      }
+    } else {
+      txId = genId('TXN');
+      await appendRow(
+        cfg,
+        TABS.TRANSACTIONS,
+        buildSalaryTransactionRow({
+          txId,
+          date,
+          businessLine,
+          recordType,
+          staffName,
+          staffRole,
+          month,
+          salaryId: existing.id,
+          leaveDeduction,
+          overtimeBonus,
+          netPaid,
+          paymentMethod,
+          notes,
+          createdAt: now,
+          fyLabel,
+        })
+      );
+    }
+  } else if (txId) {
+    try {
+      await deleteRowById(cfg, TABS.TRANSACTIONS, txId);
+    } catch {
+      // ignore if already removed
+    }
+    txId = '';
+  }
+
+  const updated: SalaryRecord = {
+    id: existing.id,
+    date,
+    fy_label: fyLabel,
+    month,
+    staff_id: staffId,
+    staff_name: staffName,
+    record_type: recordType,
+    base_salary: baseSalary,
+    working_days: workingDays,
+    absent_days: absentDays,
+    leave_deduction: leaveDeduction,
+    overtime_hours: overtimeHours,
+    overtime_bonus: overtimeBonus,
+    advance_taken: advanceTaken,
+    net_paid: netPaid,
+    business_line: businessLine,
+    payment_method: paymentMethod,
+    notes,
+    transaction_id: txId,
+    created_at: existing.created_at,
+  };
+
+  const salRowNum = salRowIndex + 1;
+  await updateRow(cfg, `${TABS.SALARY_RECORDS}!A${salRowNum}:T${salRowNum}`, [
+    updated.id,
+    updated.date,
+    updated.fy_label,
+    updated.month,
+    updated.staff_id,
+    updated.staff_name,
+    updated.record_type,
+    updated.base_salary,
+    updated.working_days,
+    updated.absent_days,
+    updated.leave_deduction,
+    updated.overtime_hours,
+    updated.overtime_bonus,
+    updated.advance_taken,
+    updated.net_paid,
+    updated.business_line,
+    updated.payment_method,
+    updated.notes,
+    updated.transaction_id,
+    updated.created_at,
+  ]);
+
+  return updated;
 }
 
 export async function deleteSalaryRecord(id: string): Promise<void> {
@@ -2071,7 +3352,10 @@ export interface PurchaseInput {
   notes?: string;
 }
 
-export async function createPurchase(input: PurchaseInput): Promise<PurchaseRecord> {
+export async function createPurchase(
+  input: PurchaseInput,
+  actor?: ActorContext
+): Promise<PurchaseRecord> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
@@ -2102,8 +3386,9 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
   const paymentMethod = str(input.payment_method) || 'Cash';
   const notes = str(input.notes);
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
-  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
   let itemId = str(input.item_id);
   let itemName = str(input.item_name);
   let category = normalizeInventoryCategory(input.category);
@@ -2139,7 +3424,7 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
     stockAfter = existing.current_stock + quantity;
 
     const sheetRowNum = rowIndex + 1;
-    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
       existing.id,
       existing.item_name,
       existing.category,
@@ -2151,6 +3436,10 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
       existing.roast_batch,
       existing.roast_date,
       expiryDate || existing.expiry_date,
+      now,
+      existing.created_by || actorLabel,
+      existing.created_at || existing.updated_at || now,
+      actorLabel,
       now,
     ]);
   } else {
@@ -2181,6 +3470,10 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
       '',
       expiryDate,
       now,
+      actorLabel,
+      now,
+      '',
+      '',
     ]);
   }
 
@@ -2231,6 +3524,15 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
     paymentMethod,
     txNotes,
     now,
+    supplierName,
+    '',
+    'Paid',
+    totalAmount,
+    0,
+    fyLabel,
+    actorLabel,
+    '',
+    '',
   ]);
 
   const record: PurchaseRecord = {
@@ -2252,6 +3554,9 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
     transaction_id: txId,
     stock_movement_id: stkId,
     created_at: now,
+    created_by: actorLabel,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.PURCHASES, [
@@ -2273,16 +3578,33 @@ export async function createPurchase(input: PurchaseInput): Promise<PurchaseReco
     record.transaction_id,
     record.stock_movement_id,
     record.created_at,
+    record.created_by || '',
+    record.last_edited_by || '',
+    record.last_edited_at || '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Purchases',
+    record.id,
+    `Purchased ${record.quantity} ${record.item_name} (${record.total_amount}${supplierName ? ` from ${supplierName}` : ''})`,
+    now
+  );
 
   return record;
 }
 
-export async function updatePurchase(id: string, input: PurchaseInput): Promise<PurchaseRecord> {
+export async function updatePurchase(
+  id: string,
+  input: PurchaseInput,
+  actor?: ActorContext
+): Promise<PurchaseRecord> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:R10000`);
+  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:U10000`);
   const purRowIndex = purRows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (purRowIndex === -1) {
     throw new Error(`Purchase record ${id} was not found.`);
@@ -2314,9 +3636,10 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
   const month = date.slice(0, 7);
   const fyLabel = str(input.fy_label) || existing.fy_label;
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
   // Synchronize inventory stock count (handle same item vs changed item)
-  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
   const targetItemId = str(input.item_id) || existing.item_id;
   let nextItemName = existing.item_name;
   let nextCategory = existing.category;
@@ -2334,7 +3657,7 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
       nextUnitSize = invItem.unit_size;
 
       const invSheetRowNum = invIndex + 1;
-      await updateRow(cfg, `${TABS.INVENTORY}!A${invSheetRowNum}:L${invSheetRowNum}`, [
+      await updateRow(cfg, `${TABS.INVENTORY}!A${invSheetRowNum}:P${invSheetRowNum}`, [
         invItem.id,
         invItem.item_name,
         invItem.category,
@@ -2347,6 +3670,10 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
         invItem.roast_date,
         expiryDate || invItem.expiry_date,
         now,
+        invItem.created_by || actorLabel,
+        invItem.created_at || invItem.updated_at || now,
+        actorLabel,
+        now,
       ]);
     }
   } else {
@@ -2356,7 +3683,7 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
       const oldInv = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[oldInvIndex]])[0];
       const revertedStock = Math.max(0, oldInv.current_stock - existing.quantity);
       const oldRowNum = oldInvIndex + 1;
-      await updateRow(cfg, `${TABS.INVENTORY}!A${oldRowNum}:L${oldRowNum}`, [
+      await updateRow(cfg, `${TABS.INVENTORY}!A${oldRowNum}:P${oldRowNum}`, [
         oldInv.id,
         oldInv.item_name,
         oldInv.category,
@@ -2368,6 +3695,10 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
         oldInv.roast_batch,
         oldInv.roast_date,
         oldInv.expiry_date,
+        now,
+        oldInv.created_by || actorLabel,
+        oldInv.created_at || oldInv.updated_at || now,
+        actorLabel,
         now,
       ]);
     }
@@ -2383,7 +3714,7 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
     nextUnitSize = newInv.unit_size;
 
     const newRowNum = newInvIndex + 1;
-    await updateRow(cfg, `${TABS.INVENTORY}!A${newRowNum}:L${newRowNum}`, [
+    await updateRow(cfg, `${TABS.INVENTORY}!A${newRowNum}:P${newRowNum}`, [
       newInv.id,
       newInv.item_name,
       newInv.category,
@@ -2395,6 +3726,10 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
       newInv.roast_batch,
       newInv.roast_date,
       expiryDate || newInv.expiry_date,
+      now,
+      newInv.created_by || actorLabel,
+      newInv.created_at || newInv.updated_at || now,
+      actorLabel,
       now,
     ]);
   }
@@ -2408,11 +3743,11 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
 
   let txId = existing.transaction_id;
   if (txId) {
-    const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:P10000`);
+    const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:Y10000`);
     const txIndex = txRows.findIndex((r, idx) => idx > 0 && str(r[0]) === txId);
     if (txIndex !== -1) {
       const txRowNum = txIndex + 1;
-      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:P${txRowNum}`, [
+      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:Y${txRowNum}`, [
         txId,
         date,
         'Expense',
@@ -2429,6 +3764,15 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
         paymentMethod,
         txNotes,
         str(txRows[txIndex][15]) || existing.created_at,
+        supplierName,
+        '',
+        'Paid',
+        nextTotal,
+        0,
+        fyLabel,
+        str(txRows[txIndex][22]) || existing.created_by || actorLabel,
+        actorLabel,
+        now,
       ]);
     } else {
       txId = genId('TXN');
@@ -2449,6 +3793,15 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
         paymentMethod,
         txNotes,
         now,
+        supplierName,
+        '',
+        'Paid',
+        nextTotal,
+        0,
+        fyLabel,
+        actorLabel,
+        '',
+        '',
       ]);
     }
   } else {
@@ -2470,6 +3823,15 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
       paymentMethod,
       txNotes,
       now,
+      supplierName,
+      '',
+      'Paid',
+      nextTotal,
+      0,
+      fyLabel,
+      actorLabel,
+      '',
+      '',
     ]);
   }
 
@@ -2519,10 +3881,13 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
     transaction_id: txId,
     stock_movement_id: existing.stock_movement_id,
     created_at: existing.created_at,
+    created_by: existing.created_by || actorLabel,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
   };
 
   const purSheetRowNum = purRowIndex + 1;
-  await updateRow(cfg, `${TABS.PURCHASES}!A${purSheetRowNum}:R${purSheetRowNum}`, [
+  await updateRow(cfg, `${TABS.PURCHASES}!A${purSheetRowNum}:U${purSheetRowNum}`, [
     updated.id,
     updated.date,
     updated.fy_label,
@@ -2541,31 +3906,46 @@ export async function updatePurchase(id: string, input: PurchaseInput): Promise<
     updated.transaction_id,
     updated.stock_movement_id,
     updated.created_at,
+    updated.created_by || '',
+    updated.last_edited_by || '',
+    updated.last_edited_at || '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Purchases',
+    updated.id,
+    `Edited purchase: ${updated.quantity} ${updated.item_name} (${existing.total_amount} -> ${updated.total_amount})`,
+    now
+  );
 
   return updated;
 }
 
-export async function deletePurchase(id: string): Promise<void> {
+export async function deletePurchase(id: string, actor?: ActorContext): Promise<void> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:R10000`);
+  const purRows = await getTabRows(cfg, `${TABS.PURCHASES}!A1:U10000`);
   const purRow = purRows.find((r, idx) => idx > 0 && str(r[0]) === id);
   if (!purRow) {
     throw new Error(`Purchase record ${id} was not found.`);
   }
   const existing = parsePurchases([TAB_HEADERS[TABS.PURCHASES], purRow])[0];
+  const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
   // Reverse purchased stock in Inventory
   if (existing.item_id && existing.quantity > 0) {
-    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+    const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
     const invIndex = invRows.findIndex((r, idx) => idx > 0 && str(r[0]) === existing.item_id);
     if (invIndex !== -1) {
       const invItem = parseInventory([TAB_HEADERS[TABS.INVENTORY], invRows[invIndex]])[0];
       const nextStock = Math.max(0, invItem.current_stock - existing.quantity);
       const sheetRowNum = invIndex + 1;
-      await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+      await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
         invItem.id,
         invItem.item_name,
         invItem.category,
@@ -2577,7 +3957,11 @@ export async function deletePurchase(id: string): Promise<void> {
         invItem.roast_batch,
         invItem.roast_date,
         invItem.expiry_date,
-        new Date().toISOString(),
+        now,
+        invItem.created_by || actorLabel,
+        invItem.created_at || invItem.updated_at || now,
+        actorLabel,
+        now,
       ]);
     }
   }
@@ -2599,6 +3983,16 @@ export async function deletePurchase(id: string): Promise<void> {
       // ignore if already deleted manually
     }
   }
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Deleted',
+    'Purchases',
+    id,
+    `Deleted purchase: ${existing.quantity} ${existing.item_name} (${existing.total_amount})`,
+    now
+  );
 }
 
 export interface CreditPaymentInput {
@@ -2990,6 +4384,7 @@ interface CherryExpenseSyncParams {
   syncExpense: boolean;
   includeCherryCost: boolean;
   createdAtFallback: string;
+  actor?: ActorContext;
   metrics: ReturnType<typeof computeCherryMetrics>;
 }
 
@@ -3009,9 +4404,12 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
     syncExpense,
     includeCherryCost,
     createdAtFallback,
+    actor,
     metrics,
   } = params;
 
+  const actorLabel = actorLabelOf(actor);
+  const now = new Date().toISOString();
   const storedIds = new Set(
     existingTxIdStr
       .split(',')
@@ -3020,12 +4418,13 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
   );
   const refToken = `Ref: ${batchId}`;
 
-  const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:V10000`);
+  const txRows = await getTabRows(cfg, `${TABS.TRANSACTIONS}!A1:Y10000`);
   const matchedRows: Array<{
     rowIndex: number;
     id: string;
     notes: string;
     createdAt: string;
+    createdBy: string;
   }> = [];
 
   for (let i = 1; i < txRows.length; i++) {
@@ -3041,6 +4440,7 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
         id,
         notes: rowNotes,
         createdAt: str(r[15]) || createdAtFallback,
+        createdBy: str(r[22]) || actorLabel,
       });
     }
   }
@@ -3134,7 +4534,7 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
     if (existingMatch) {
       claimedIndices.add(existingMatch.rowIndex);
       const txRowNum = existingMatch.rowIndex + 1;
-      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:V${txRowNum}`, [
+      await updateRow(cfg, `${TABS.TRANSACTIONS}!A${txRowNum}:Y${txRowNum}`, [
         existingMatch.id,
         date,
         'Expense',
@@ -3157,6 +4557,9 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
         comp.amount,
         0,
         fyLabel,
+        existingMatch.createdBy,
+        actorLabel,
+        now,
       ]);
       activeTxIds.push(existingMatch.id);
     } else {
@@ -3184,6 +4587,9 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
         comp.amount,
         0,
         fyLabel,
+        actorLabel,
+        '',
+        '',
       ]);
       activeTxIds.push(newTxId);
     }
@@ -3199,7 +4605,10 @@ async function syncRedCherryBatchExpenses(params: CherryExpenseSyncParams): Prom
   return activeTxIds.join(',');
 }
 
-export async function createCherryBatch(input: SaveCherryBatchInput): Promise<CherryBatch> {
+export async function createCherryBatch(
+  input: SaveCherryBatchInput,
+  actor?: ActorContext
+): Promise<CherryBatch> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
@@ -3232,6 +4641,7 @@ export async function createCherryBatch(input: SaveCherryBatchInput): Promise<Ch
   const notes = str(input.notes);
   const purchaseId = str(input.purchase_id);
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
   const syncExpense = input.sync_expense !== false;
   const includeCherryCost = Boolean(input.include_cherry_cost) && !purchaseId;
@@ -3251,6 +4661,7 @@ export async function createCherryBatch(input: SaveCherryBatchInput): Promise<Ch
     syncExpense,
     includeCherryCost,
     createdAtFallback: now,
+    actor,
     metrics: m,
   });
 
@@ -3282,6 +4693,9 @@ export async function createCherryBatch(input: SaveCherryBatchInput): Promise<Ch
     transaction_id: txId,
     purchase_id: purchaseId,
     created_at: now,
+    created_by: actorLabel,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.CHERRY_BATCHES, [
@@ -3312,19 +4726,33 @@ export async function createCherryBatch(input: SaveCherryBatchInput): Promise<Ch
     batch.transaction_id,
     batch.created_at,
     batch.purchase_id || '',
+    batch.created_by || '',
+    batch.last_edited_by || '',
+    batch.last_edited_at || '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Red Cherry COGS',
+    batch.id,
+    `Saved batch ${batch.batch_name} (${batch.cherry_weight_kg} kg cherry, total COGS: ${batch.total_cost})`,
+    now
+  );
 
   return batch;
 }
 
 export async function updateCherryBatch(
   id: string,
-  input: SaveCherryBatchInput
+  input: SaveCherryBatchInput,
+  actor?: ActorContext
 ): Promise<CherryBatch> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AA5000`);
+  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AD5000`);
   const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (rowIndex === -1) {
     throw new Error('Red Cherry batch not found.');
@@ -3352,6 +4780,7 @@ export async function updateCherryBatch(
   }
 
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
   const syncExpense = input.sync_expense !== false;
   const includeCherryCost = Boolean(input.include_cherry_cost) && !purchaseId;
 
@@ -3370,6 +4799,7 @@ export async function updateCherryBatch(
     syncExpense,
     includeCherryCost,
     createdAtFallback: existing.created_at || now,
+    actor,
     metrics: m,
   });
 
@@ -3401,10 +4831,13 @@ export async function updateCherryBatch(
     transaction_id: txId,
     purchase_id: purchaseId,
     created_at: existing.created_at,
+    created_by: existing.created_by || actorLabel,
+    last_edited_by: actorLabel,
+    last_edited_at: now,
   };
 
   const sheetRowNum = rowIndex + 1;
-  await updateRow(cfg, `${TABS.CHERRY_BATCHES}!A${sheetRowNum}:AA${sheetRowNum}`, [
+  await updateRow(cfg, `${TABS.CHERRY_BATCHES}!A${sheetRowNum}:AD${sheetRowNum}`, [
     updated.id,
     updated.date,
     updated.fy_label,
@@ -3432,20 +4865,34 @@ export async function updateCherryBatch(
     updated.transaction_id,
     updated.created_at,
     updated.purchase_id || '',
+    updated.created_by || '',
+    updated.last_edited_by || '',
+    updated.last_edited_at || '',
   ]);
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Edited',
+    'Red Cherry COGS',
+    updated.id,
+    `Updated batch ${updated.batch_name} (total COGS: ${updated.total_cost})`,
+    now
+  );
 
   return updated;
 }
 
-export async function deleteCherryBatch(id: string): Promise<void> {
+export async function deleteCherryBatch(id: string, actor?: ActorContext): Promise<void> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AA5000`);
+  const rows = await getTabRows(cfg, `${TABS.CHERRY_BATCHES}!A1:AD5000`);
   const row = rows.find((r, idx) => idx > 0 && str(r[0]) === id);
   if (!row) {
     throw new Error(`Red Cherry batch ${id} not found.`);
   }
+  const batchName = str(row[3]) || id;
   const txIdStr = str(row[24]);
   const storedIds = new Set(
     txIdStr
@@ -3473,6 +4920,15 @@ export async function deleteCherryBatch(id: string): Promise<void> {
   if (txIndices.length > 0) {
     await deleteRowsByIndices(cfg, TABS.TRANSACTIONS, txIndices);
   }
+
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Deleted',
+    'Red Cherry COGS',
+    id,
+    `Deleted batch ${batchName}`
+  );
 }
 
 export interface PushCogsToInventoryInput {
@@ -3491,7 +4947,8 @@ export interface PushCogsToInventoryInput {
 }
 
 export async function pushCogsToInventory(
-  input: PushCogsToInventoryInput
+  input: PushCogsToInventoryInput,
+  actor?: ActorContext
 ): Promise<InventoryItem> {
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
@@ -3501,8 +4958,9 @@ export async function pushCogsToInventory(
   const addUnits = Math.max(0, num(input.add_stock_units));
   const date = str(input.roast_date) || new Date().toISOString().slice(0, 10);
   const now = new Date().toISOString();
+  const actorLabel = actorLabelOf(actor);
 
-  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:L5000`);
+  const invRows = await getTabRows(cfg, `${TABS.INVENTORY}!A1:P5000`);
   const targetId = str(input.inventory_item_id);
 
   if (targetId) {
@@ -3523,10 +4981,14 @@ export async function pushCogsToInventory(
       roast_batch: str(input.roast_batch) || existing.roast_batch,
       roast_date: str(input.roast_date) || existing.roast_date,
       updated_at: now,
+      created_by: existing.created_by || actorLabel,
+      created_at: existing.created_at || existing.updated_at || now,
+      last_edited_by: actorLabel,
+      last_edited_at: now,
     };
 
     const sheetRowNum = rowIndex + 1;
-    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:L${sheetRowNum}`, [
+    await updateRow(cfg, `${TABS.INVENTORY}!A${sheetRowNum}:P${sheetRowNum}`, [
       updated.id,
       updated.item_name,
       updated.category,
@@ -3539,6 +5001,10 @@ export async function pushCogsToInventory(
       updated.roast_date,
       updated.expiry_date,
       updated.updated_at,
+      updated.created_by,
+      updated.created_at,
+      updated.last_edited_by,
+      updated.last_edited_at,
     ]);
 
     const purchaseId = str(input.purchase_id);
@@ -3570,6 +5036,16 @@ export async function pushCogsToInventory(
       ]);
     }
 
+    await appendAuditLog(
+      cfg,
+      actor,
+      'Edited',
+      'Red Cherry COGS',
+      updated.id,
+      `Applied COGS & +${addUnits} units to ${updated.item_name} (cost: ${updated.purchase_price})`,
+      now
+    );
+
     return updated;
   }
 
@@ -3591,6 +5067,10 @@ export async function pushCogsToInventory(
     roast_date: str(input.roast_date),
     expiry_date: '',
     updated_at: now,
+    created_by: actorLabel,
+    created_at: now,
+    last_edited_by: '',
+    last_edited_at: '',
   };
 
   await appendRow(cfg, TABS.INVENTORY, [
@@ -3606,6 +5086,10 @@ export async function pushCogsToInventory(
     created.roast_date,
     created.expiry_date,
     created.updated_at,
+    created.created_by,
+    created.created_at,
+    created.last_edited_by,
+    created.last_edited_at,
   ]);
 
   const purchaseId = str(input.purchase_id);
@@ -3637,5 +5121,81 @@ export async function pushCogsToInventory(
     ]);
   }
 
+  await appendAuditLog(
+    cfg,
+    actor,
+    'Added',
+    'Red Cherry COGS',
+    created.id,
+    `Created Coffee Beans SKU ${created.item_name} (${addUnits} units, cost: ${created.purchase_price})`,
+    now
+  );
+
   return created;
 }
+
+export interface CashBankEntryInput {
+  date: string;
+  entry_type: CashBankEntryType;
+  account?: CashBankAccount;
+  amount: number;
+  notes?: string;
+}
+
+export async function createCashBankEntry(input: CashBankEntryInput): Promise<CashBankEntry> {
+  const cfg = getEnvConfig();
+  await ensureSheetStructure(false);
+
+  const settings = parseSettings(await getTabRows(cfg, `${TABS.SETTINGS}!A1:B50`));
+  const date = str(input.date) || new Date().toISOString().slice(0, 10);
+  if (date < settings.fy_start_date || date > settings.fy_end_date) {
+    throw new Error(
+      `Entry date (${date}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`
+    );
+  }
+
+  const entryType = normalizeCashBankEntryType(input.entry_type);
+  const account: CashBankAccount =
+    entryType === 'Cash to Bank'
+      ? 'Cash'
+      : entryType === 'Bank to Cash'
+      ? 'Bank'
+      : input.account === 'Bank'
+      ? 'Bank'
+      : 'Cash';
+  const amount = Number(Math.max(0, num(input.amount)).toFixed(2));
+  if (amount <= 0) {
+    throw new Error('Amount must be greater than zero.');
+  }
+
+  const now = new Date().toISOString();
+  const entry: CashBankEntry = {
+    id: genId('CB'),
+    date,
+    fy_label: settings.fy_label,
+    entry_type: entryType,
+    account,
+    amount,
+    notes: str(input.notes),
+    created_at: now,
+  };
+
+  await appendRow(cfg, TABS.CASH_BANK_LEDGER, [
+    entry.id,
+    entry.date,
+    entry.fy_label,
+    entry.entry_type,
+    entry.account,
+    entry.amount,
+    entry.notes,
+    entry.created_at,
+  ]);
+
+  return entry;
+}
+
+export async function deleteCashBankEntry(id: string): Promise<void> {
+  const cfg = getEnvConfig();
+  await deleteRowById(cfg, TABS.CASH_BANK_LEDGER, id);
+}
+

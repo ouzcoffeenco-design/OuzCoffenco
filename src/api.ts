@@ -1,6 +1,9 @@
 import type {
   AuthSessionStatus,
   BusinessLine,
+  CashBankAccount,
+  CashBankEntry,
+  CashBankEntryType,
   CherryBatch,
   CherryStage,
   CreditPayment,
@@ -12,6 +15,7 @@ import type {
   PurchaseRecord,
   SalaryRecord,
   SalaryRecordType,
+  StaffAccessAccount,
   StaffMember,
   StaffStatus,
   Transaction,
@@ -54,7 +58,14 @@ export function fetchAuthSession(): Promise<AuthSessionStatus> {
 export function loginAdminApi(username: string, password: string): Promise<AuthSessionStatus> {
   return requestJson<AuthSessionStatus>('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ mode: 'admin', username, password }),
+  });
+}
+
+export function loginStaffApi(staffId: string, pin: string): Promise<AuthSessionStatus> {
+  return requestJson<AuthSessionStatus>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 'staff', staff_id: staffId, pin }),
   });
 }
 
@@ -154,6 +165,16 @@ export function createTransactionApi(payload: CreateTransactionPayload): Promise
   });
 }
 
+export function updateTransactionApi(
+  id: string,
+  payload: CreateTransactionPayload
+): Promise<Transaction> {
+  return requestJson<Transaction>(`/api/transactions/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function deleteTransactionApi(id: string): Promise<{ ok: boolean }> {
   return requestJson<{ ok: boolean }>(`/api/transactions/${encodeURIComponent(id)}`, {
     method: 'DELETE',
@@ -201,6 +222,26 @@ export interface CreateEnrollmentPayload {
 export function createEnrollmentApi(payload: CreateEnrollmentPayload): Promise<Enrollment> {
   return requestJson<Enrollment>('/api/enrollments', {
     method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface UpdateEnrollmentPayload {
+  enrollment_date: string;
+  student_name: string;
+  phone?: string;
+  course_name: string;
+  batch_timing?: string;
+  total_fee: number;
+  notes?: string;
+}
+
+export function updateEnrollmentApi(
+  id: string,
+  payload: UpdateEnrollmentPayload
+): Promise<Enrollment> {
+  return requestJson<Enrollment>(`/api/enrollments/${encodeURIComponent(id)}`, {
+    method: 'PUT',
     body: JSON.stringify(payload),
   });
 }
@@ -265,6 +306,16 @@ export interface CreateSalaryRecordPayload {
 export function createSalaryRecordApi(payload: CreateSalaryRecordPayload): Promise<SalaryRecord> {
   return requestJson<SalaryRecord>('/api/salary', {
     method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSalaryRecordApi(
+  id: string,
+  payload: CreateSalaryRecordPayload
+): Promise<SalaryRecord> {
+  return requestJson<SalaryRecord>(`/api/salary/${encodeURIComponent(id)}`, {
+    method: 'PUT',
     body: JSON.stringify(payload),
   });
 }
@@ -386,3 +437,56 @@ export function pushCogsToInventoryApi(payload: PushCogsToInventoryPayload): Pro
     body: JSON.stringify(payload),
   });
 }
+
+export interface CreateCashBankEntryPayload {
+  date: string;
+  entry_type: CashBankEntryType;
+  account?: CashBankAccount;
+  amount: number;
+  notes?: string;
+}
+
+export function createCashBankEntryApi(payload: CreateCashBankEntryPayload): Promise<CashBankEntry> {
+  return requestJson<CashBankEntry>('/api/cash-bank', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteCashBankEntryApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/cash-bank/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface SaveStaffAccessPayload {
+  staff_id: string;
+  staff_name: string;
+  role_title?: string;
+  pin?: string;
+  status?: StaffStatus;
+}
+
+export function createStaffAccessApi(payload: SaveStaffAccessPayload): Promise<StaffAccessAccount> {
+  return requestJson<StaffAccessAccount>('/api/staff-access', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateStaffAccessApi(
+  id: string,
+  payload: SaveStaffAccessPayload
+): Promise<StaffAccessAccount> {
+  return requestJson<StaffAccessAccount>(`/api/staff-access/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteStaffAccessApi(id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/staff-access/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+

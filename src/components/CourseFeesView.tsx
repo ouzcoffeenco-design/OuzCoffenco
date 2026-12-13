@@ -4,17 +4,20 @@ import {
   ArrowUpRight,
   BookOpen,
   Download,
+  Edit3,
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   createEnrollmentApi,
   createTransactionApi,
   deleteTransactionApi,
   recordEnrollmentPaymentApi,
+  updateEnrollmentApi,
 } from '../api.ts';
-import type { Enrollment, PaymentMethod, WorkspaceData } from '../types.ts';
+import type { Enrollment, PaymentMethod, UserRole, WorkspaceData } from '../types.ts';
 import {
   downloadCsv,
   formatCurrency,
@@ -27,6 +30,7 @@ import {
 
 interface CourseFeesViewProps {
   data: WorkspaceData;
+  userRole?: UserRole;
   onRefresh: () => Promise<void>;
 }
 
@@ -70,11 +74,13 @@ function getBatchGroupOrder(timing: string): number {
   return 500;
 }
 
-export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
+export function CourseFeesView({ data, userRole = 'admin', onRefresh }: CourseFeesViewProps) {
   const { settings, enrollments, transactions, status } = data;
   const currency = settings.currency || 'NPR';
 
   const [formMode, setFormMode] = useState<CourseFormMode>('new');
+  const activeFormMode: CourseFormMode =
+    userRole === 'staff' && (formMode === 'income' || formMode === 'expense') ? 'new' : formMode;
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
@@ -124,6 +130,17 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'All' | 'Income' | 'Expense'>('All');
   const [ledgerMonthFilter, setLedgerMonthFilter] = useState<string>('All');
   const [confirmDeleteTxId, setConfirmDeleteTxId] = useState<string | null>(null);
+
+  // Edit Enrollment Modal State
+  const [editingEnrollment, setEditingEnrollment] = useState<Enrollment | null>(null);
+  const [editEnrollDate, setEditEnrollDate] = useState('');
+  const [editStudentName, setEditStudentName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editCourseName, setEditCourseName] = useState('');
+  const [editBatchTimingOption, setEditBatchTimingOption] = useState('11:00 AM – 1:00 PM');
+  const [editCustomBatchTiming, setEditCustomBatchTiming] = useState('');
+  const [editTotalFee, setEditTotalFee] = useState('');
+  const [editNotes, setEditNotes] = useState('');
 
   const fyMonths = useMemo(
     () => getFyMonths(settings.fy_start_date, settings.fy_end_date),
@@ -283,12 +300,71 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
     return { inc, exp, net: inc - exp };
   }, [filteredCourseLedger]);
 
+  function openEditEnrollmentModal(en: Enrollment) {
+    setEditingEnrollment(en);
+    setEditEnrollDate(en.enrollment_date);
+    setEditStudentName(en.student_name);
+    setEditPhone(en.phone || '');
+    setEditCourseName(en.course_name);
+    const matchingPreset = BATCH_TIMING_PRESETS.find(
+      (p) => p.toLowerCase() === (en.batch_timing || '').trim().toLowerCase()
+    );
+    if (matchingPreset) {
+      setEditBatchTimingOption(matchingPreset);
+      setEditCustomBatchTiming('');
+    } else {
+      setEditBatchTimingOption('__custom__');
+      setEditCustomBatchTiming(en.batch_timing || '');
+    }
+    setEditTotalFee(String(en.total_fee));
+    setEditNotes(en.notes || '');
+  }
+
+  async function handleSaveEditEnrollment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingEnrollment) return;
+    setFeedback(null);
+    const resolvedBatch =
+      editBatchTimingOption === '__custom__'
+        ? editCustomBatchTiming.trim()
+        : editBatchTimingOption.trim();
+    if (!resolvedBatch) {
+      setFeedback({ type: 'error', text: 'Batch Timing is required.' });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const updated = await updateEnrollmentApi(editingEnrollment.id, {
+        enrollment_date: editEnrollDate,
+        student_name: editStudentName.trim(),
+        phone: editPhone.trim(),
+        course_name: editCourseName.trim(),
+        batch_timing: resolvedBatch,
+        total_fee: Number(editTotalFee) || 0,
+        notes: editNotes.trim(),
+      });
+      setEditingEnrollment(null);
+      await onRefresh();
+      setFeedback({
+        type: 'success',
+        text: `Updated enrollment for ${updated.student_name} (${updated.batch_timing} · #${updated.batch_serial}).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update enrollment.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
     setFeedback(null);
     setSubmitting(true);
     try {
-      if (formMode === 'new') {
+      if (activeFormMode === 'new') {
         if (!resolvedBatchTiming) {
           throw new Error('Please choose or enter a Batch Timing for this enrollment.');
         }
@@ -312,7 +388,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
           type: 'success',
           text: `Saved ${saved.student_name} in ${saved.batch_timing} as Serial #${saved.batch_serial} and synced to Google Sheets.`,
         });
-      } else if (formMode === 'installment') {
+      } else if (activeFormMode === 'installment') {
         if (!selectedEnrollmentId) {
           throw new Error('Please select a student with a pending fee balance.');
         }
@@ -329,7 +405,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
           type: 'success',
           text: 'Course fee installment recorded in Google Sheets and synced to Course Income.',
         });
-      } else if (formMode === 'income') {
+      } else if (activeFormMode === 'income') {
         const amt = Number(incAmount) || 0;
         if (amt <= 0) {
           throw new Error('Income amount must be greater than zero.');
@@ -460,22 +536,28 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-2 border-b border-stone-200">
         <div>
           <h1 className="text-xl font-semibold text-stone-900 tracking-tight">
-            Course Fees, Income &amp; Expenses
+            {userRole === 'staff'
+              ? 'Course Enrollments & Batches'
+              : 'Course Fees, Income & Expenses'}
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
-            Barista Institute student enrollments, course fee collections, and expenses for running courses · {settings.fy_label}
+            {userRole === 'staff'
+              ? `Barista Institute batch enrollments and student fee collections · ${settings.fy_label}`
+              : `Barista Institute student enrollments, course fee collections, and expenses for running courses · ${settings.fy_label}`}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportEnrollmentsCsv}
-          disabled={filteredEnrollments.length === 0}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 self-start sm:self-auto whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Enrollments CSV</span>
-        </button>
+        {userRole === 'admin' && (
+          <button
+            type="button"
+            onClick={handleExportEnrollmentsCsv}
+            disabled={filteredEnrollments.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 self-start sm:self-auto whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export Enrollments CSV</span>
+          </button>
+        )}
       </div>
 
       {feedback && (
@@ -490,7 +572,8 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
         </div>
       )}
 
-      {/* 4-Column Course Financial Summary Strip */}
+      {/* 4-Column Course Financial Summary Strip (Admin Only) */}
+      {userRole === 'admin' && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
         <div className="p-5">
           <div className="text-xs font-medium text-stone-500">
@@ -544,17 +627,18 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
           </div>
         </div>
       </div>
+      )}
 
       {/* Course Entry Form (Enrollments, Course Income & Running Expenses) */}
       <div className="bg-white border border-stone-200 rounded-lg p-5">
         <form onSubmit={handleFormSubmit} className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-semibold text-stone-900">
-              {formMode === 'new'
+              {activeFormMode === 'new'
                 ? 'New Student Enrollment & Fee'
-                : formMode === 'installment'
+                : activeFormMode === 'installment'
                 ? 'Collect Remaining Course Fee'
-                : formMode === 'income'
+                : activeFormMode === 'income'
                 ? 'Record Other Course Income'
                 : 'Record Course Running Expense'}
             </h2>
@@ -564,7 +648,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                 type="button"
                 onClick={() => setFormMode('new')}
                 className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                  formMode === 'new'
+                  activeFormMode === 'new'
                     ? 'bg-white text-stone-900 shadow-xs'
                     : 'text-stone-600 hover:text-stone-900'
                 }`}
@@ -575,39 +659,43 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                 type="button"
                 onClick={() => setFormMode('installment')}
                 className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                  formMode === 'installment'
+                  activeFormMode === 'installment'
                     ? 'bg-white text-stone-900 shadow-xs'
                     : 'text-stone-600 hover:text-stone-900'
                 }`}
               >
                 Collect Fee ({openEnrollments.length})
               </button>
-              <button
-                type="button"
-                onClick={() => setFormMode('income')}
-                className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                  formMode === 'income'
-                    ? 'bg-white text-stone-900 shadow-xs'
-                    : 'text-stone-600 hover:text-stone-900'
-                }`}
-              >
-                Course Income
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormMode('expense')}
-                className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
-                  formMode === 'expense'
-                    ? 'bg-white text-stone-900 shadow-xs'
-                    : 'text-stone-600 hover:text-stone-900'
-                }`}
-              >
-                Course Expense
-              </button>
+              {userRole === 'admin' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setFormMode('income')}
+                    className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
+                      activeFormMode === 'income'
+                        ? 'bg-white text-stone-900 shadow-xs'
+                        : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    Course Income
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormMode('expense')}
+                    className={`px-3 py-1 text-xs font-medium rounded-sm whitespace-nowrap ${
+                      activeFormMode === 'expense'
+                        ? 'bg-white text-stone-900 shadow-xs'
+                        : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    Course Expense
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          {formMode === 'new' && (
+          {activeFormMode === 'new' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -762,7 +850,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
             </div>
           )}
 
-          {formMode === 'installment' && (
+          {activeFormMode === 'installment' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -847,7 +935,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
             </div>
           )}
 
-          {formMode === 'income' && (
+          {activeFormMode === 'income' && userRole === 'admin' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -936,7 +1024,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
             </div>
           )}
 
-          {formMode === 'expense' && (
+          {activeFormMode === 'expense' && userRole === 'admin' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
@@ -1034,9 +1122,9 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
               disabled={submitting || !status.connected}
               className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-medium bg-stone-900 text-white rounded-md hover:bg-stone-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
             >
-              {formMode === 'expense' ? (
+              {activeFormMode === 'expense' ? (
                 <ArrowDownRight className="w-4 h-4" />
-              ) : formMode === 'income' ? (
+              ) : activeFormMode === 'income' ? (
                 <Plus className="w-4 h-4" />
               ) : (
                 <BookOpen className="w-4 h-4" />
@@ -1044,11 +1132,11 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
               <span>
                 {submitting
                   ? 'Saving...'
-                  : formMode === 'new'
+                  : activeFormMode === 'new'
                   ? 'Save Enrollment'
-                  : formMode === 'installment'
+                  : activeFormMode === 'installment'
                   ? 'Record Fee Payment'
-                  : formMode === 'income'
+                  : activeFormMode === 'income'
                   ? 'Save Course Income'
                   : 'Save Course Expense'}
               </span>
@@ -1139,15 +1227,17 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                     {group.items.length} student{group.items.length === 1 ? '' : 's'}
                   </span>
                 </div>
-                <div className="text-xs text-stone-600 font-mono tabular-nums flex flex-wrap items-center gap-x-4 gap-y-1">
-                  <span>Fee: {formatCurrency(group.totalFeeSum, currency)}</span>
-                  <span className="text-emerald-700">
-                    Paid: {formatCurrency(group.totalPaidSum, currency)}
-                  </span>
-                  <span className={group.totalDueSum > 0 ? 'text-amber-700 font-medium' : ''}>
-                    Due: {formatCurrency(group.totalDueSum, currency)}
-                  </span>
-                </div>
+                {userRole === 'admin' && (
+                  <div className="text-xs text-stone-600 font-mono tabular-nums flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>Fee: {formatCurrency(group.totalFeeSum, currency)}</span>
+                    <span className="text-emerald-700">
+                      Paid: {formatCurrency(group.totalPaidSum, currency)}
+                    </span>
+                    <span className={group.totalDueSum > 0 ? 'text-amber-700 font-medium' : ''}>
+                      Due: {formatCurrency(group.totalDueSum, currency)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="overflow-x-auto">
@@ -1183,6 +1273,13 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                         <td className="py-3 px-4 text-stone-700">
                           <div>{en.course_name}</div>
                           {en.notes && <div className="text-xs text-stone-500">{en.notes}</div>}
+                          {userRole === 'admin' && (en.created_by || en.last_edited_by) && (
+                            <div className="text-[11px] text-stone-400">
+                              {en.created_by ? `By ${en.created_by}` : ''}
+                              {en.created_by && en.last_edited_by ? ' · ' : ''}
+                              {en.last_edited_by ? `Edited: ${en.last_edited_by}` : ''}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-stone-700 whitespace-nowrap">
                           {formatCurrency(en.total_fee, currency)}
@@ -1209,22 +1306,32 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                           {en.status}
                         </td>
                         <td className="py-3 px-5 text-right whitespace-nowrap">
-                          {en.balance_due > 0 ? (
+                          <div className="inline-flex items-center gap-2">
+                            {en.balance_due > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFormMode('installment');
+                                  setSelectedEnrollmentId(en.id);
+                                  setInstallmentAmount(String(en.balance_due));
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className="text-xs font-medium text-stone-800 hover:text-stone-950 underline underline-offset-4"
+                              >
+                                Collect Fee
+                              </button>
+                            ) : (
+                              <span className="text-xs text-emerald-700">Settled</span>
+                            )}
                             <button
                               type="button"
-                              onClick={() => {
-                                setFormMode('installment');
-                                setSelectedEnrollmentId(en.id);
-                                setInstallmentAmount(String(en.balance_due));
-                                window.scrollTo({ top: 0, behavior: 'smooth' });
-                              }}
-                              className="text-xs font-medium text-stone-800 hover:text-stone-950 underline underline-offset-4"
+                              onClick={() => openEditEnrollmentModal(en)}
+                              aria-label="Edit enrollment"
+                              className="p-1 text-stone-400 hover:text-stone-900 rounded"
                             >
-                              Collect Fee
+                              <Edit3 className="w-3.5 h-3.5" />
                             </button>
-                          ) : (
-                            <span className="text-xs text-emerald-700">Settled</span>
-                          )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1236,7 +1343,8 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
         )}
       </div>
 
-      {/* Course Income & Running Expenses Ledger */}
+      {/* Course Income & Running Expenses Ledger (Admin Only) */}
+      {userRole === 'admin' && (
       <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
         <div className="p-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div>
@@ -1389,6 +1497,151 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
           </div>
         )}
       </div>
+      )}
+
+      {/* Edit Student Enrollment Modal */}
+      {editingEnrollment && (
+        <div className="fixed inset-0 z-50 bg-stone-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-stone-200 rounded-lg w-full max-w-lg max-h-[90vh] overflow-y-auto">
+            <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-stone-900">
+                Edit Enrollment · {editingEnrollment.student_name}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingEnrollment(null)}
+                className="p-1 text-stone-400 hover:text-stone-700 rounded"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditEnrollment} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Enrollment Date (AD)
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={editEnrollDate}
+                    onChange={(e) => setEditEnrollDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Student Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editStudentName}
+                    onChange={(e) => setEditStudentName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Phone (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={editPhone}
+                    onChange={(e) => setEditPhone(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Course</label>
+                  <input
+                    type="text"
+                    required
+                    value={editCourseName}
+                    onChange={(e) => setEditCourseName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Batch Timing
+                  </label>
+                  <select
+                    value={editBatchTimingOption}
+                    onChange={(e) => setEditBatchTimingOption(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
+                  >
+                    {BATCH_TIMING_PRESETS.map((preset) => (
+                      <option key={preset} value={preset}>
+                        {preset}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom Timing...</option>
+                  </select>
+                </div>
+                {editBatchTimingOption === '__custom__' && (
+                  <div>
+                    <label className="block text-xs font-medium text-stone-600 mb-1">
+                      Custom Batch Timing
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editCustomBatchTiming}
+                      onChange={(e) => setEditCustomBatchTiming(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Total Course Fee ({currency})
+                  </label>
+                  <input
+                    type="number"
+                    min={editingEnrollment.paid_amount}
+                    step="any"
+                    required
+                    value={editTotalFee}
+                    onChange={(e) => setEditTotalFee(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                  />
+                  <div className="text-[11px] text-stone-400 mt-1">
+                    Already paid: {formatCurrency(editingEnrollment.paid_amount, currency)}
+                  </div>
+                </div>
+                <div className={editBatchTimingOption === '__custom__' ? 'sm:col-span-2' : ''}>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Notes</label>
+                  <input
+                    type="text"
+                    value={editNotes}
+                    onChange={(e) => setEditNotes(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 flex items-center justify-end gap-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingEnrollment(null)}
+                  className="px-4 py-2 text-sm font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 text-sm font-medium bg-stone-900 text-white rounded-md hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {submitting ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

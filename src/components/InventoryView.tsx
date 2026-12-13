@@ -17,7 +17,7 @@ import {
   deleteInventoryItemApi,
   updateInventoryItemApi,
 } from '../api.ts';
-import type { InventoryCategory, InventoryItem, WorkspaceData } from '../types.ts';
+import type { InventoryCategory, InventoryItem, UserRole, WorkspaceData } from '../types.ts';
 import {
   daysUntil,
   downloadCsv,
@@ -28,6 +28,7 @@ import {
 
 interface InventoryViewProps {
   data: WorkspaceData;
+  userRole?: UserRole;
   initialAdjustItemId?: string | null;
   onClearInitialAdjust?: () => void;
   onRefresh: () => Promise<void>;
@@ -43,6 +44,7 @@ const CATEGORIES: InventoryCategory[] = [
 
 export function InventoryView({
   data,
+  userRole = 'admin',
   initialAdjustItemId,
   onClearInitialAdjust,
   onRefresh,
@@ -303,25 +305,29 @@ export function InventoryView({
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={availableItems.length === 0}
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print Available Stock</span>
-          </button>
+          {userRole === 'admin' && (
+            <>
+              <button
+                type="button"
+                disabled={availableItems.length === 0}
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Available Stock</span>
+              </button>
 
-          <button
-            type="button"
-            disabled={availableItems.length === 0}
-            onClick={handleExportAvailableCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export Stock</span>
-          </button>
+              <button
+                type="button"
+                disabled={availableItems.length === 0}
+                onClick={handleExportAvailableCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Stock</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -348,7 +354,11 @@ export function InventoryView({
       )}
 
       {/* Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
+      <div
+        className={`grid grid-cols-2 ${
+          userRole === 'admin' ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+        } bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200`}
+      >
         <div className="p-4">
           <div className="text-xs text-stone-500">Total Items</div>
           <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-stone-900">
@@ -361,12 +371,14 @@ export function InventoryView({
             {totalUnits}
           </div>
         </div>
-        <div className="p-4">
-          <div className="text-xs text-stone-500">Stock Cost Value</div>
-          <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-stone-900">
-            {formatCurrency(totalCostValue, currency)}
+        {userRole === 'admin' && (
+          <div className="p-4">
+            <div className="text-xs text-stone-500">Stock Cost Value</div>
+            <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-stone-900">
+              {formatCurrency(totalCostValue, currency)}
+            </div>
           </div>
-        </div>
+        )}
         <div className="p-4">
           <div className="text-xs text-stone-500">Low-Stock Alerts</div>
           <div
@@ -493,6 +505,13 @@ export function InventoryView({
                               </span>
                             </div>
                           )}
+                          {userRole === 'admin' && (item.created_by || item.last_edited_by) && (
+                            <div className="text-[11px] font-normal text-stone-400 mt-0.5">
+                              {item.created_by ? `By ${item.created_by}` : ''}
+                              {item.created_by && item.last_edited_by ? ' · ' : ''}
+                              {item.last_edited_by ? `Edited: ${item.last_edited_by}` : ''}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-xs text-stone-600">
                           {item.category} · {item.unit_size}
@@ -565,32 +584,34 @@ export function InventoryView({
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
-                            {confirmDeleteId === item.id ? (
-                              <div className="inline-flex items-center gap-1.5 pl-1">
+                            {userRole === 'admin' && (
+                              confirmDeleteId === item.id ? (
+                                <div className="inline-flex items-center gap-1.5 pl-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteItem(item.id)}
+                                    className="text-xs font-medium text-red-700 hover:underline"
+                                  >
+                                    Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="text-xs text-stone-500"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
                                 <button
                                   type="button"
-                                  onClick={() => handleDeleteItem(item.id)}
-                                  className="text-xs font-medium text-red-700 hover:underline"
+                                  onClick={() => setConfirmDeleteId(item.id)}
+                                  aria-label="Delete item"
+                                  className="p-1.5 text-stone-400 hover:text-red-700 rounded"
                                 >
-                                  Delete
+                                  <Trash2 className="w-4 h-4" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="text-xs text-stone-500"
-                                >
-                                  No
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(item.id)}
-                                aria-label="Delete item"
-                                className="p-1.5 text-stone-400 hover:text-red-700 rounded"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              )
                             )}
                           </div>
                         </td>
@@ -935,8 +956,9 @@ export function InventoryView({
       )}
       </div>
 
-      {/* Dedicated Printable Available Stock Sheet */}
-      <div className="hidden print:block space-y-5">
+      {/* Dedicated Printable Available Stock Sheet (Admin only) */}
+      {userRole === 'admin' && (
+        <div className="hidden print:block space-y-5">
         <div className="pb-3 border-b border-stone-300 flex items-end justify-between">
           <div>
             <div className="text-lg font-bold text-stone-900">{settings.business_name}</div>
@@ -1034,6 +1056,7 @@ export function InventoryView({
           </tfoot>
         </table>
       </div>
+      )}
     </div>
   );
 }

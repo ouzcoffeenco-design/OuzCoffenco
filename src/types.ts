@@ -23,7 +23,7 @@ export type StockMovementType = 'Sale' | 'Purchase' | 'Adjustment';
 
 export type StaffStatus = 'Active' | 'Inactive';
 
-export type SalaryRecordType = 'Advance' | 'Salary';
+export type SalaryRecordType = 'Advance' | 'Salary' | 'Overtime Bonus';
 
 export interface FinancialYearSettings {
   fy_label: string;
@@ -32,7 +32,20 @@ export interface FinancialYearSettings {
   currency: string;
   business_name: string;
   working_days?: number;
+  opening_cash_balance?: number;
+  opening_bank_balance?: number;
 }
+
+export type UserRole = 'admin' | 'staff';
+
+export type AuditActionType = 'Added' | 'Edited' | 'Deleted';
+
+export type AuditModule =
+  | 'Sales'
+  | 'Purchases'
+  | 'Inventory'
+  | 'Red Cherry COGS'
+  | 'Course Enrollment';
 
 export interface InventoryItem {
   id: string;
@@ -47,6 +60,10 @@ export interface InventoryItem {
   roast_date: string;
   expiry_date: string;
   updated_at: string;
+  created_by?: string;
+  created_at?: string;
+  last_edited_by?: string;
+  last_edited_at?: string;
 }
 
 export interface Transaction {
@@ -72,6 +89,9 @@ export interface Transaction {
   paid_amount?: number;
   due_amount?: number;
   fy_label?: string;
+  created_by?: string;
+  last_edited_by?: string;
+  last_edited_at?: string;
 }
 
 export interface Enrollment {
@@ -88,6 +108,9 @@ export interface Enrollment {
   status: EnrollmentStatus;
   notes: string;
   created_at: string;
+  created_by?: string;
+  last_edited_by?: string;
+  last_edited_at?: string;
 }
 
 export interface StockMovement {
@@ -117,7 +140,34 @@ export interface ConnectionStatus {
 export interface AuthSessionStatus {
   authenticated: boolean;
   adminConfigured: boolean;
+  role?: UserRole;
   username?: string;
+  staffId?: string;
+  staffName?: string;
+}
+
+export interface StaffAccessAccount {
+  id: string;
+  staff_id: string;
+  staff_name: string;
+  role_title: string;
+  status: StaffStatus;
+  created_at: string;
+  updated_at: string;
+  created_by: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor_role: UserRole;
+  actor_id: string;
+  actor_name: string;
+  actor_label: string;
+  action_type: AuditActionType;
+  module: AuditModule;
+  record_id: string;
+  summary: string;
 }
 
 export interface StaffMember {
@@ -173,6 +223,9 @@ export interface PurchaseRecord {
   transaction_id: string;
   stock_movement_id: string;
   created_at: string;
+  created_by?: string;
+  last_edited_by?: string;
+  last_edited_at?: string;
 }
 
 export interface CreditPayment {
@@ -225,6 +278,28 @@ export interface CherryBatch {
   transaction_id: string;
   purchase_id?: string;
   created_at: string;
+  created_by?: string;
+  last_edited_by?: string;
+  last_edited_at?: string;
+}
+
+export type CashBankAccount = 'Cash' | 'Bank';
+
+export type CashBankEntryType =
+  | 'Owner Capital In'
+  | 'Owner Drawings Out'
+  | 'Cash to Bank'
+  | 'Bank to Cash';
+
+export interface CashBankEntry {
+  id: string;
+  date: string;
+  fy_label: string;
+  entry_type: CashBankEntryType;
+  account: CashBankAccount;
+  amount: number;
+  notes: string;
+  created_at: string;
 }
 
 export interface WorkspaceData {
@@ -239,6 +314,9 @@ export interface WorkspaceData {
   purchases: PurchaseRecord[];
   creditPayments: CreditPayment[];
   cherryBatches: CherryBatch[];
+  cashBankEntries: CashBankEntry[];
+  staffAccess: StaffAccessAccount[];
+  auditLogs: AuditLogEntry[];
 }
 
 export interface FyPreset {
@@ -276,4 +354,6 @@ export const DEFAULT_SETTINGS: FinancialYearSettings = {
   currency: 'NPR',
   business_name: 'OuzCoffee&Co.',
   working_days: 26,
+  opening_cash_balance: 0,
+  opening_bank_balance: 0,
 };

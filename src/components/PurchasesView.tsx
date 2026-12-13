@@ -18,6 +18,7 @@ import type {
   InventoryCategory,
   PaymentMethod,
   PurchaseRecord,
+  UserRole,
   WorkspaceData,
 } from '../types.ts';
 import {
@@ -32,6 +33,7 @@ import {
 
 interface PurchasesViewProps {
   data: WorkspaceData;
+  userRole?: UserRole;
   onRefresh: () => Promise<void>;
 }
 
@@ -48,7 +50,7 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-export function PurchasesView({ data, onRefresh }: PurchasesViewProps) {
+export function PurchasesView({ data, userRole = 'admin', onRefresh }: PurchasesViewProps) {
   const { settings, inventory, purchases, status } = data;
   const currency = settings.currency || 'NPR';
 
@@ -469,15 +471,17 @@ export function PurchasesView({ data, onRefresh }: PurchasesViewProps) {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          disabled={filteredPurchases.length === 0}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 self-start sm:self-auto whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Purchases CSV</span>
-        </button>
+        {userRole === 'admin' && (
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filteredPurchases.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 self-start sm:self-auto whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export Purchases CSV</span>
+          </button>
+        )}
       </div>
 
       {feedback && (
@@ -492,42 +496,44 @@ export function PurchasesView({ data, onRefresh }: PurchasesViewProps) {
         </div>
       )}
 
-      {/* 4-Column Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">{settings.fy_label} Purchases</div>
-          <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {summaryStats.totalCount}
+      {/* 4-Column Summary Strip (Admin only) */}
+      {userRole === 'admin' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
+          <div className="p-5">
+            <div className="text-xs font-medium text-stone-500">{settings.fy_label} Purchases</div>
+            <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
+              {summaryStats.totalCount}
+            </div>
+            <div className="mt-1.5 text-xs text-stone-500">Logged in Purchases tab</div>
           </div>
-          <div className="mt-1.5 text-xs text-stone-500">Logged in Purchases tab</div>
-        </div>
 
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">Units Restocked</div>
-          <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {summaryStats.totalUnits}
+          <div className="p-5">
+            <div className="text-xs font-medium text-stone-500">Units Restocked</div>
+            <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
+              {summaryStats.totalUnits}
+            </div>
+            <div className="mt-1.5 text-xs text-stone-500">Added to Inventory stock</div>
           </div>
-          <div className="mt-1.5 text-xs text-stone-500">Added to Inventory stock</div>
-        </div>
 
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">{settings.fy_label} Purchase Spend</div>
-          <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {formatCurrency(summaryStats.totalSpend, currency)}
+          <div className="p-5">
+            <div className="text-xs font-medium text-stone-500">{settings.fy_label} Purchase Spend</div>
+            <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
+              {formatCurrency(summaryStats.totalSpend, currency)}
+            </div>
+            <div className="mt-1.5 text-xs text-stone-500">Synced to Expenses</div>
           </div>
-          <div className="mt-1.5 text-xs text-stone-500">Synced to Expenses</div>
-        </div>
 
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500">
-            {formatMonthLabel(currentYm)} Purchases
+          <div className="p-5">
+            <div className="text-xs font-medium text-stone-500">
+              {formatMonthLabel(currentYm)} Purchases
+            </div>
+            <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
+              {formatCurrency(summaryStats.monthSpend, currency)}
+            </div>
+            <div className="mt-1.5 text-xs text-stone-500">Category: Inventory / Stock Purchases</div>
           </div>
-          <div className="mt-2 text-2xl font-semibold text-stone-900 font-mono tabular-nums">
-            {formatCurrency(summaryStats.monthSpend, currency)}
-          </div>
-          <div className="mt-1.5 text-xs text-stone-500">Category: Inventory / Stock Purchases</div>
         </div>
-      </div>
+      )}
 
       {/* Purchase Entry Form */}
       <div className="bg-white border border-stone-200 rounded-lg p-5">
@@ -999,9 +1005,16 @@ export function PurchasesView({ data, onRefresh }: PurchasesViewProps) {
                           .filter(Boolean)
                           .join(' · ') || '—'}
                       </div>
+                      {userRole === 'admin' && (rec.created_by || rec.last_edited_by) && (
+                        <div className="text-[11px] text-stone-400 mt-0.5 truncate">
+                          {rec.created_by ? `By ${rec.created_by}` : ''}
+                          {rec.created_by && rec.last_edited_by ? ' · ' : ''}
+                          {rec.last_edited_by ? `Edited: ${rec.last_edited_by}` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-5 text-right whitespace-nowrap">
-                      {confirmDeleteId === rec.id ? (
+                      {userRole === 'admin' && confirmDeleteId === rec.id ? (
                         <div className="inline-flex items-center gap-2 text-xs">
                           <span className="text-stone-500">Reverse stock &amp; expense?</span>
                           <button
@@ -1030,14 +1043,16 @@ export function PurchasesView({ data, onRefresh }: PurchasesViewProps) {
                           >
                             <Edit3 className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(rec.id)}
-                            aria-label="Delete purchase"
-                            className="p-1.5 text-stone-400 hover:text-red-700 rounded"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {userRole === 'admin' && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(rec.id)}
+                              aria-label="Delete purchase"
+                              className="p-1.5 text-stone-400 hover:text-red-700 rounded"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       )}
                     </td>

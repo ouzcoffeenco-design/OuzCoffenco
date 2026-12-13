@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  Clock,
   Download,
   Edit2,
   Plus,
+  ShieldCheck,
   Trash2,
   UserCheck,
   UserPlus,
@@ -17,6 +19,7 @@ import {
   deleteSalaryRecordApi,
   deleteStaffApi,
   saveSettings,
+  updateSalaryRecordApi,
   updateStaffApi,
 } from '../api.ts';
 import type {
@@ -29,16 +32,25 @@ import type {
   WorkspaceData,
 } from '../types.ts';
 import {
+  buildLaterPaymentsMap,
+  classifyPaymentAccount,
+  computeCashBankSummary,
+} from '../utils/accounting.ts';
+import {
   downloadCsv,
   formatCurrency,
   formatDateShort,
   formatMonthLabel,
   getFyMonths,
   getTodayIso,
+  isWithinDateRange,
 } from '../utils/format.ts';
 
 interface SalaryManagementViewProps {
   data: WorkspaceData;
+  initialPayoutMode?: SalaryRecordType | null;
+  onClearInitialPayoutMode?: () => void;
+  onOpenStaffAudit?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -76,6 +88,7 @@ interface StaffMonthSummary {
   staff: StaffMember;
   baseSalary: number;
   advancesTaken: number;
+  overtimeBonusPaid: number;
   salarySettled: number;
   leaveDeduction: number;
   absentDays: number;
@@ -88,8 +101,14 @@ interface StaffMonthSummary {
   hasSalarySettlement: boolean;
 }
 
-export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewProps) {
-  const { settings, staffList, salaryRecords, status } = data;
+export function SalaryManagementView({
+  data,
+  initialPayoutMode,
+  onClearInitialPayoutMode,
+  onOpenStaffAudit,
+  onRefresh,
+}: SalaryManagementViewProps) {
+  const { settings, staffList, salaryRecords, transactions, creditPayments, cashBankEntries, status } = data;
   const currency = settings.currency || 'NPR';
   const defaultWorkingDays = settings.working_days ?? 26;
 
@@ -98,7 +117,15 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     [settings.fy_start_date, settings.fy_end_date]
   );
 
-  const currentYm = getTodayIso().slice(0, 7);
+  const defaultFyDate = useMemo(() => {
+    const today = getTodayIso();
+    if (isWithinDateRange(today, settings.fy_start_date, settings.fy_end_date)) {
+      return today;
+    }
+    return settings.fy_start_date || today;
+  }, [settings.fy_start_date, settings.fy_end_date]);
+
+  const currentYm = defaultFyDate.slice(0, 7);
   const initialMonth = fyMonths.includes(currentYm) ? currentYm : fyMonths[0] || currentYm;
 
   const [selectedMonth, setSelectedMonth] = useState<string>(initialMonth);
@@ -127,10 +154,11 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
   const [confirmDeleteStaffId, setConfirmDeleteStaffId] = useState<string | null>(null);
   const [confirmDeleteSalaryId, setConfirmDeleteSalaryId] = useState<string | null>(null);
 
-  // Payout / Advance modal state
+  // Payout / Advance / Overtime modal state
   const [payoutModalOpen, setPayoutModalOpen] = useState(false);
+  const [editingSalaryRecord, setEditingSalaryRecord] = useState<SalaryRecord | null>(null);
   const [payoutType, setPayoutType] = useState<SalaryRecordType>('Salary');
-  const [payoutDate, setPayoutDate] = useState(getTodayIso());
+  const [payoutDate, setPayoutDate] = useState(defaultFyDate);
   const [payoutMonth, setPayoutMonth] = useState(initialMonth);
   const [payoutStaffId, setPayoutStaffId] = useState('');
   const [modalWorkingDays, setModalWorkingDays] = useState(String(defaultWorkingDays));
@@ -152,6 +180,23 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
   const activeMonth = fyMonths.length > 0 && !fyMonths.includes(selectedMonth) ? fyMonths[0] : selectedMonth;
 
+  const laterPaymentsByTx = useMemo(
+    () => buildLaterPaymentsMap(creditPayments),
+    [creditPayments]
+  );
+
+  const cashBankSummary = useMemo(
+    () =>
+      computeCashBankSummary(
+        settings,
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        cashBankEntries
+      ),
+    [settings, transactions, creditPayments, laterPaymentsByTx, cashBankEntries]
+  );
+
   // Sync working days quick input when settings update externally
   const settingsWorkingDaysChanged = Number(workingDaysInput) !== defaultWorkingDays;
 
@@ -169,19 +214,25 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
       const advancesTaken = records
         .filter((r) => r.record_type === 'Advance')
         .reduce((sum, r) => sum + r.net_paid, 0);
+      const otRows = records.filter((r) => r.record_type === 'Overtime Bonus');
+      const overtimeBonusPaid = otRows.reduce((sum, r) => sum + r.net_paid, 0);
       const salaryRows = records.filter((r) => r.record_type === 'Salary');
       const salarySettled = salaryRows.reduce((sum, r) => sum + r.net_paid, 0);
       const leaveDeductionTotal = salaryRows.reduce((sum, r) => sum + r.leave_deduction, 0);
       const absentDaysTotal = salaryRows.reduce((sum, r) => sum + r.absent_days, 0);
-      const overtimeBonusTotal = salaryRows.reduce((sum, r) => sum + r.overtime_bonus, 0);
-      const overtimeHoursTotal = salaryRows.reduce((sum, r) => sum + r.overtime_hours, 0);
+      const overtimeBonusTotal =
+        salaryRows.reduce((sum, r) => sum + r.overtime_bonus, 0) +
+        otRows.reduce((sum, r) => sum + (r.overtime_bonus || r.net_paid), 0);
+      const overtimeHoursTotal =
+        salaryRows.reduce((sum, r) => sum + r.overtime_hours, 0) +
+        otRows.reduce((sum, r) => sum + r.overtime_hours, 0);
 
       const baseSalary = staff.monthly_base_salary;
       const netEntitlement = Math.max(
         0,
         baseSalary + overtimeBonusTotal - leaveDeductionTotal
       );
-      const totalCashPaid = advancesTaken + salarySettled;
+      const totalCashPaid = advancesTaken + overtimeBonusPaid + salarySettled;
       const remainingBalance = Math.max(0, netEntitlement - totalCashPaid);
 
       let payStatus: 'Paid' | 'Partial' | 'Pending' = 'Pending';
@@ -197,6 +248,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
         staff,
         baseSalary,
         advancesTaken,
+        overtimeBonusPaid,
         salarySettled,
         leaveDeduction: leaveDeductionTotal,
         absentDays: absentDaysTotal,
@@ -217,8 +269,18 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     const advancesTotal = monthlySummaries.reduce((sum, row) => sum + row.advancesTaken, 0);
     const totalPaid = monthlySummaries.reduce((sum, row) => sum + row.totalCashPaid, 0);
     const pendingTotal = monthlySummaries.reduce((sum, row) => sum + row.remainingBalance, 0);
-    return { activeCount, baseTotal, advancesTotal, totalPaid, pendingTotal };
-  }, [staffList, monthlySummaries]);
+
+    const monthRecords = salaryRecords.filter((r) => r.month === activeMonth);
+    let paidCash = 0;
+    let paidBank = 0;
+    for (const r of monthRecords) {
+      if (r.net_paid <= 0) continue;
+      if (classifyPaymentAccount(r.payment_method) === 'Cash') paidCash += r.net_paid;
+      else paidBank += r.net_paid;
+    }
+
+    return { activeCount, baseTotal, advancesTotal, totalPaid, pendingTotal, paidCash, paidBank };
+  }, [staffList, monthlySummaries, salaryRecords, activeMonth]);
 
   const filteredHistory = useMemo(() => {
     return salaryRecords.filter((rec) => {
@@ -361,12 +423,18 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     }
   }
 
-  function computeStaffMonthDefaults(staffId: string, month: string, wDays: number) {
+  function computeStaffMonthDefaults(
+    staffId: string,
+    month: string,
+    wDays: number,
+    excludeRecordId?: string
+  ) {
     const member = staffList.find((s) => s.id === staffId);
     if (!member) {
       return {
         advances: 0,
         priorSalaryPaid: 0,
+        priorOtPaid: 0,
         priorLeave: 0,
         priorOt: 0,
         hourlyRate: 0,
@@ -375,25 +443,32 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
       };
     }
 
-    const recs = salaryRecords.filter((r) => r.staff_id === staffId && r.month === month);
+    const recs = salaryRecords.filter(
+      (r) => r.staff_id === staffId && r.month === month && r.id !== excludeRecordId
+    );
     const advances = recs
       .filter((r) => r.record_type === 'Advance')
       .reduce((sum, r) => sum + r.net_paid, 0);
+    const otRecs = recs.filter((r) => r.record_type === 'Overtime Bonus');
+    const priorOtPaid = otRecs.reduce((sum, r) => sum + r.net_paid, 0);
     const salaryRecs = recs.filter((r) => r.record_type === 'Salary');
     const priorSalaryPaid = salaryRecs.reduce((sum, r) => sum + r.net_paid, 0);
     const priorLeave = salaryRecs.reduce((sum, r) => sum + r.leave_deduction, 0);
-    const priorOt = salaryRecs.reduce((sum, r) => sum + r.overtime_bonus, 0);
+    const priorOt =
+      salaryRecs.reduce((sum, r) => sum + r.overtime_bonus, 0) +
+      otRecs.reduce((sum, r) => sum + (r.overtime_bonus || r.net_paid), 0);
 
     const safeDays = Math.max(1, wDays || 26);
     const hourlyRate = Math.round(member.monthly_base_salary / (safeDays * 8));
     const netPayable = Math.max(
       0,
-      member.monthly_base_salary + priorOt - priorLeave - advances - priorSalaryPaid
+      member.monthly_base_salary + priorOt - priorLeave - advances - priorOtPaid - priorSalaryPaid
     );
 
     return {
       advances,
       priorSalaryPaid,
+      priorOtPaid,
       priorLeave,
       priorOt,
       hourlyRate,
@@ -413,8 +488,9 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     const wDays = defaultWorkingDays;
     const calc = computeStaffMonthDefaults(targetId, targetMonth, wDays);
 
+    setEditingSalaryRecord(null);
     setPayoutType(type);
-    setPayoutDate(getTodayIso());
+    setPayoutDate(defaultFyDate);
     setPayoutMonth(targetMonth);
     setPayoutStaffId(targetId);
     setModalWorkingDays(String(wDays));
@@ -431,9 +507,54 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     setPayoutModalOpen(true);
   }
 
-  function recalcSettlementOnStaffOrMonthChange(nextStaffId: string, nextMonth: string, nextType: SalaryRecordType) {
+  useEffect(() => {
+    if (initialPayoutMode) {
+      if (staffList.length > 0 && status.connected) {
+        openPayoutModal(initialPayoutMode);
+      }
+      onClearInitialPayoutMode?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPayoutMode]);
+
+  function openEditSalaryModal(rec: SalaryRecord) {
+    const wDays = rec.working_days || defaultWorkingDays;
+    const member = staffList.find((s) => s.id === rec.staff_id);
+    const base = member?.monthly_base_salary ?? rec.base_salary;
+    const derivedHourly =
+      rec.overtime_hours > 0 && rec.overtime_bonus > 0
+        ? Math.round(rec.overtime_bonus / rec.overtime_hours)
+        : Math.round(base / (Math.max(1, wDays) * 8));
+
+    setEditingSalaryRecord(rec);
+    setPayoutType(rec.record_type);
+    setPayoutDate(rec.date);
+    setPayoutMonth(rec.month);
+    setPayoutStaffId(rec.staff_id);
+    setModalWorkingDays(String(wDays));
+    setAbsentDays(String(rec.absent_days));
+    setLeaveDeduction(String(rec.leave_deduction));
+    setOvertimeHours(String(rec.overtime_hours));
+    setOvertimeHourlyRate(String(derivedHourly));
+    setOvertimeBonus(String(rec.overtime_bonus));
+    setAdvanceTakenInput(String(rec.advance_taken));
+    setAmountPayingNow(String(rec.net_paid));
+    setPayoutBusinessLine(rec.business_line);
+    const validMethod: PaymentMethod = PAYMENT_METHODS.includes(rec.payment_method as PaymentMethod)
+      ? (rec.payment_method as PaymentMethod)
+      : 'Bank Transfer';
+    setPayoutMethod(validMethod);
+    setPayoutNotes(rec.notes || '');
+    setPayoutModalOpen(true);
+  }
+
+  function recalcSettlementOnStaffOrMonthChange(
+    nextStaffId: string,
+    nextMonth: string,
+    nextType: SalaryRecordType
+  ) {
     const wDays = Math.max(1, Number(modalWorkingDays) || defaultWorkingDays);
-    const calc = computeStaffMonthDefaults(nextStaffId, nextMonth, wDays);
+    const calc = computeStaffMonthDefaults(nextStaffId, nextMonth, wDays, editingSalaryRecord?.id);
     setAbsentDays('0');
     setLeaveDeduction('0');
     setOvertimeHours('0');
@@ -443,27 +564,38 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     setPayoutBusinessLine(calc.businessLine);
     if (nextType === 'Salary') {
       setAmountPayingNow(String(calc.netPayable));
+    } else {
+      setAmountPayingNow('');
     }
   }
 
   const selectedModalStaff = staffList.find((s) => s.id === payoutStaffId) || null;
-  const modalBaseSalary = selectedModalStaff?.monthly_base_salary ?? 0;
+  const modalBaseSalary =
+    selectedModalStaff?.monthly_base_salary ?? editingSalaryRecord?.base_salary ?? 0;
   const modalDaysNum = Math.min(31, Math.max(1, Number(modalWorkingDays) || defaultWorkingDays));
   const modalPerDayRate = modalDaysNum > 0 ? modalBaseSalary / modalDaysNum : 0;
 
   const priorModalContext = useMemo(() => {
     if (!payoutStaffId) {
-      return { priorSalaryPaid: 0, priorLeave: 0, priorOt: 0 };
+      return { priorSalaryPaid: 0, priorOtPaid: 0, priorLeave: 0, priorOt: 0 };
     }
-    const salaryRecs = salaryRecords.filter(
-      (r) => r.staff_id === payoutStaffId && r.month === payoutMonth && r.record_type === 'Salary'
+    const recs = salaryRecords.filter(
+      (r) =>
+        r.staff_id === payoutStaffId &&
+        r.month === payoutMonth &&
+        r.id !== editingSalaryRecord?.id
     );
+    const salaryRecs = recs.filter((r) => r.record_type === 'Salary');
+    const otRecs = recs.filter((r) => r.record_type === 'Overtime Bonus');
     return {
       priorSalaryPaid: salaryRecs.reduce((sum, r) => sum + r.net_paid, 0),
+      priorOtPaid: otRecs.reduce((sum, r) => sum + r.net_paid, 0),
       priorLeave: salaryRecs.reduce((sum, r) => sum + r.leave_deduction, 0),
-      priorOt: salaryRecs.reduce((sum, r) => sum + r.overtime_bonus, 0),
+      priorOt:
+        salaryRecs.reduce((sum, r) => sum + r.overtime_bonus, 0) +
+        otRecs.reduce((sum, r) => sum + (r.overtime_bonus || r.net_paid), 0),
     };
-  }, [salaryRecords, payoutStaffId, payoutMonth]);
+  }, [salaryRecords, payoutStaffId, payoutMonth, editingSalaryRecord]);
 
   const leaveDedNum = Math.max(0, Number(leaveDeduction) || 0);
   const otBonusNum = Math.max(0, Number(overtimeBonus) || 0);
@@ -477,6 +609,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
         priorModalContext.priorLeave -
         leaveDedNum -
         advTakenNum -
+        priorModalContext.priorOtPaid -
         priorModalContext.priorSalaryPaid
     )
   );
@@ -491,6 +624,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
           priorModalContext.priorLeave -
           nextLeaveDed -
           nextAdvTaken -
+          priorModalContext.priorOtPaid -
           priorModalContext.priorSalaryPaid
       )
     );
@@ -526,8 +660,13 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     const hrs = Math.max(0, Number(val) || 0);
     const rate = Math.max(0, Number(overtimeHourlyRate) || 0);
     const computedBonus = Math.round(hrs * rate);
-    setOvertimeBonus(String(computedBonus));
-    updateSettlementAutoAmount(leaveDedNum, computedBonus, advTakenNum);
+    if (payoutType === 'Overtime Bonus') {
+      setAmountPayingNow(String(computedBonus));
+      setOvertimeBonus(String(computedBonus));
+    } else {
+      setOvertimeBonus(String(computedBonus));
+      updateSettlementAutoAmount(leaveDedNum, computedBonus, advTakenNum);
+    }
   }
 
   function handleOvertimeRateChange(val: string) {
@@ -535,8 +674,13 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     const hrs = Math.max(0, Number(overtimeHours) || 0);
     const rate = Math.max(0, Number(val) || 0);
     const computedBonus = Math.round(hrs * rate);
-    setOvertimeBonus(String(computedBonus));
-    updateSettlementAutoAmount(leaveDedNum, computedBonus, advTakenNum);
+    if (payoutType === 'Overtime Bonus') {
+      setAmountPayingNow(String(computedBonus));
+      setOvertimeBonus(String(computedBonus));
+    } else {
+      setOvertimeBonus(String(computedBonus));
+      updateSettlementAutoAmount(leaveDedNum, computedBonus, advTakenNum);
+    }
   }
 
   function handleOvertimeBonusDirectChange(val: string) {
@@ -555,36 +699,71 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
     e.preventDefault();
     if (!payoutStaffId) return;
     setFeedback(null);
+
+    if (!isWithinDateRange(payoutDate, settings.fy_start_date, settings.fy_end_date)) {
+      setFeedback({
+        type: 'error',
+        text: `Payout date (${payoutDate}) must fall within the active Financial Year (${settings.fy_start_date} to ${settings.fy_end_date}).`,
+      });
+      return;
+    }
+
     setSubmitting(true);
     try {
       const payingAmount = Math.max(0, Number(amountPayingNow) || 0);
-      await createSalaryRecordApi({
+      const payload = {
         date: payoutDate,
         fy_label: settings.fy_label,
         month: payoutMonth,
         staff_id: payoutStaffId,
         record_type: payoutType,
         working_days: modalDaysNum,
-        absent_days: payoutType === 'Advance' ? 0 : Math.max(0, Number(absentDays) || 0),
-        leave_deduction: payoutType === 'Advance' ? 0 : leaveDedNum,
+        absent_days: payoutType === 'Salary' ? Math.max(0, Number(absentDays) || 0) : 0,
+        leave_deduction: payoutType === 'Salary' ? leaveDedNum : 0,
         overtime_hours: payoutType === 'Advance' ? 0 : Math.max(0, Number(overtimeHours) || 0),
-        overtime_bonus: payoutType === 'Advance' ? 0 : otBonusNum,
-        advance_taken: payoutType === 'Advance' ? payingAmount : advTakenNum,
+        overtime_bonus:
+          payoutType === 'Advance'
+            ? 0
+            : payoutType === 'Overtime Bonus'
+            ? payingAmount
+            : otBonusNum,
+        advance_taken:
+          payoutType === 'Advance'
+            ? payingAmount
+            : payoutType === 'Overtime Bonus'
+            ? 0
+            : advTakenNum,
         net_paid: payingAmount,
         business_line: payoutBusinessLine,
         payment_method: payoutMethod,
         notes: payoutNotes.trim(),
-      });
+      };
+
+      if (editingSalaryRecord) {
+        await updateSalaryRecordApi(editingSalaryRecord.id, payload);
+      } else {
+        await createSalaryRecordApi(payload);
+      }
+
       setPayoutModalOpen(false);
+      setEditingSalaryRecord(null);
       await onRefresh();
+
+      const accountLabel =
+        classifyPaymentAccount(payoutMethod) === 'Cash' ? 'Cash in Hand' : 'Bank Balance';
+      const staffLabel = selectedModalStaff?.staff_name || editingSalaryRecord?.staff_name || 'staff';
+      const actionVerb = editingSalaryRecord ? 'Updated' : 'Recorded';
+
       setFeedback({
         type: 'success',
         text:
           payoutType === 'Advance'
-            ? `Recorded ${formatCurrency(payingAmount, currency)} salary advance for ${selectedModalStaff?.staff_name || 'staff'} and synced to Expenses (Salaries).`
+            ? `${actionVerb} ${formatCurrency(payingAmount, currency)} salary advance for ${staffLabel} — synced to ${accountLabel} & Expenses (Staff Salary / Payroll).`
+            : payoutType === 'Overtime Bonus'
+            ? `${actionVerb} ${formatCurrency(payingAmount, currency)} overtime bonus for ${staffLabel} — synced to ${accountLabel} & Expenses (Staff Salary / Payroll).`
             : payingAmount > 0
-            ? `Recorded ${formatCurrency(payingAmount, currency)} salary settlement for ${selectedModalStaff?.staff_name || 'staff'} and synced to Expenses (Salaries).`
-            : `Settled ${formatMonthLabel(payoutMonth)} salary for ${selectedModalStaff?.staff_name || 'staff'} (covered by prior advance/deductions).`,
+            ? `${actionVerb} ${formatCurrency(payingAmount, currency)} salary settlement for ${staffLabel} — synced to ${accountLabel} & Expenses (Staff Salary / Payroll).`
+            : `${actionVerb} ${formatMonthLabel(payoutMonth)} salary settlement for ${staffLabel} (covered by prior advance/overtime/deductions).`,
       });
     } catch (err) {
       setFeedback({
@@ -605,7 +784,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
       await onRefresh();
       setFeedback({
         type: 'success',
-        text: 'Salary record and its linked Salaries expense entry were removed.',
+        text: 'Payroll record removed and linked Cash/Bank & Staff Salary / Payroll expense recalculated.',
       });
     } catch (err) {
       setFeedback({
@@ -668,7 +847,8 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
             Salary Management
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
-            Staff payroll, leave deductions, overtime bonuses, and advances synced to Expenses (Salaries) · {settings.fy_label}
+            Salaries, advances &amp; overtime synced to Cash/Bank and Expenses (Staff Salary / Payroll) ·{' '}
+            {settings.fy_label}
           </p>
         </div>
 
@@ -692,6 +872,27 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
             <Wallet className="w-4 h-4" />
             <span>Record Advance</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => openPayoutModal('Overtime Bonus')}
+            disabled={!status.connected || staffList.length === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium bg-white text-stone-800 border border-stone-300 rounded-md hover:bg-stone-50 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Clock className="w-4 h-4" />
+            <span>Overtime Bonus</span>
+          </button>
+
+          {onOpenStaffAudit && (
+            <button
+              type="button"
+              onClick={onOpenStaffAudit}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium bg-[#FAF8F5] text-[#211410] border border-[#E8DFD5] rounded-md hover:bg-[#F3ECE4] whitespace-nowrap"
+            >
+              <ShieldCheck className="w-4 h-4 text-[#D95D39]" />
+              <span>Staff IDs &amp; Audit Log</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -807,7 +1008,10 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
           <div className="mt-2 text-2xl font-semibold text-emerald-700 font-mono tabular-nums">
             {formatCurrency(monthTotals.totalPaid, currency)}
           </div>
-          <div className="mt-1.5 text-xs text-stone-500">Synced to Expenses · Salaries</div>
+          <div className="mt-1.5 text-xs text-stone-500 font-mono tabular-nums">
+            Cash: {formatCurrency(monthTotals.paidCash, currency)} · Bank:{' '}
+            {formatCurrency(monthTotals.paidBank, currency)}
+          </div>
         </div>
 
         <div className="p-5">
@@ -819,8 +1023,9 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
           >
             {formatCurrency(monthTotals.pendingTotal, currency)}
           </div>
-          <div className="mt-1.5 text-xs text-stone-500">
-            Based on {defaultWorkingDays}d/month rate
+          <div className="mt-1.5 text-xs text-stone-500 font-mono tabular-nums">
+            Live Cash: {formatCurrency(cashBankSummary.cashInHand, currency)} · Bank:{' '}
+            {formatCurrency(cashBankSummary.bankBalance, currency)}
           </div>
         </div>
       </div>
@@ -946,7 +1151,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                           {row.status}
                         </td>
                         <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openPayoutModal('Advance', row.staff.id)}
@@ -954,6 +1159,14 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                               className="px-2.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50"
                             >
                               Advance
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openPayoutModal('Overtime Bonus', row.staff.id)}
+                              disabled={!status.connected}
+                              className="px-2.5 py-1.5 text-xs font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50"
+                            >
+                              OT Bonus
                             </button>
                             <button
                               type="button"
@@ -1141,6 +1354,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                 <option value="All">All Types</option>
                 <option value="Salary">Salary Settlements</option>
                 <option value="Advance">Salary Advances</option>
+                <option value="Overtime Bonus">Overtime Bonuses</option>
               </select>
             </div>
 
@@ -1157,7 +1371,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
           {filteredHistory.length === 0 ? (
             <div className="p-8 text-center text-sm text-stone-500">
-              No salary or advance payouts match the selected filters.
+              No salary, advance, or overtime payouts match the selected filters.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -1169,7 +1383,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                     <th className="py-2.5 px-4">Breakdown (Leave / OT / Advance)</th>
                     <th className="py-2.5 px-4">Area &amp; Method</th>
                     <th className="py-2.5 px-4 text-right">Net Paid</th>
-                    <th className="py-2.5 px-5 text-right">Action</th>
+                    <th className="py-2.5 px-5 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100 text-sm">
@@ -1185,15 +1399,31 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                         <div className="font-medium text-stone-900">{rec.staff_name}</div>
                         <div
                           className={`text-xs font-medium ${
-                            rec.record_type === 'Advance' ? 'text-amber-700' : 'text-stone-600'
+                            rec.record_type === 'Advance'
+                              ? 'text-amber-700'
+                              : rec.record_type === 'Overtime Bonus'
+                              ? 'text-emerald-700'
+                              : 'text-stone-600'
                           }`}
                         >
-                          {rec.record_type === 'Advance' ? 'Salary Advance' : 'Salary Settlement'}
+                          {rec.record_type === 'Advance'
+                            ? 'Salary Advance'
+                            : rec.record_type === 'Overtime Bonus'
+                            ? 'Overtime Bonus'
+                            : 'Salary Settlement'}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-stone-600">
                         {rec.record_type === 'Advance' ? (
                           <span>{rec.notes || 'Advance payout'}</span>
+                        ) : rec.record_type === 'Overtime Bonus' ? (
+                          <div className="space-y-0.5 font-mono tabular-nums">
+                            <div>
+                              OT +{formatCurrency(rec.overtime_bonus || rec.net_paid, currency)}
+                              {rec.overtime_hours > 0 ? ` (${rec.overtime_hours}h)` : ''}
+                            </div>
+                            {rec.notes && <div className="font-sans text-stone-500">{rec.notes}</div>}
+                          </div>
                         ) : (
                           <div className="space-y-0.5 font-mono tabular-nums">
                             <div>
@@ -1216,7 +1446,10 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                       </td>
                       <td className="py-3 px-4 text-xs text-stone-500">
                         <div>{rec.business_line}</div>
-                        <div>{rec.payment_method}</div>
+                        <div>
+                          {rec.payment_method} (
+                          {classifyPaymentAccount(rec.payment_method) === 'Cash' ? 'Cash' : 'Bank'})
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-semibold text-stone-900 whitespace-nowrap tabular-nums">
                         {formatCurrency(rec.net_paid, currency)}
@@ -1241,14 +1474,24 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                             </button>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteSalaryId(rec.id)}
-                            className="text-stone-400 hover:text-red-700"
-                            title="Delete record and synced expense"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => openEditSalaryModal(rec)}
+                              className="text-stone-400 hover:text-stone-900"
+                              title="Edit payroll record and recalculate Cash/Bank & Expenses"
+                            >
+                              <Edit2 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSalaryId(rec.id)}
+                              className="text-stone-400 hover:text-red-700"
+                              title="Delete record and synced expense"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -1389,14 +1632,19 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
         </div>
       )}
 
-      {/* Modal 2: Record Salary Payout or Advance */}
+      {/* Modal 2: Record / Edit Salary, Advance or Overtime Bonus */}
       {payoutModalOpen && (
         <div className="fixed inset-0 z-50 bg-stone-950/40 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white border border-stone-200 rounded-lg w-full max-w-2xl overflow-hidden my-6">
-            <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between">
-              <div className="flex items-center gap-3">
+            <div className="px-5 py-4 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-sm font-semibold text-stone-900">
-                  {payoutType === 'Advance' ? 'Record Salary Advance' : 'Pay Monthly Salary'}
+                  {editingSalaryRecord ? 'Edit ' : ''}
+                  {payoutType === 'Advance'
+                    ? 'Salary Advance'
+                    : payoutType === 'Overtime Bonus'
+                    ? 'Overtime Bonus Payout'
+                    : 'Monthly Salary Settlement'}
                 </h2>
                 <div className="inline-flex border border-stone-300 rounded-md overflow-hidden text-xs">
                   <button
@@ -1427,11 +1675,32 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                   >
                     Advance
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayoutType('Overtime Bonus');
+                      recalcSettlementOnStaffOrMonthChange(
+                        payoutStaffId,
+                        payoutMonth,
+                        'Overtime Bonus'
+                      );
+                    }}
+                    className={`px-2.5 py-1 font-medium ${
+                      payoutType === 'Overtime Bonus'
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-white text-stone-600 hover:bg-stone-50'
+                    }`}
+                  >
+                    Overtime Bonus
+                  </button>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setPayoutModalOpen(false)}
+                onClick={() => {
+                  setPayoutModalOpen(false);
+                  setEditingSalaryRecord(null);
+                }}
                 className="text-stone-400 hover:text-stone-700"
               >
                 <X className="w-4 h-4" />
@@ -1442,11 +1711,13 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Payout Date
+                    Payout Date (AD · {settings.fy_label})
                   </label>
                   <input
                     type="date"
                     required
+                    min={settings.fy_start_date}
+                    max={settings.fy_end_date}
                     value={payoutDate}
                     onChange={(e) => setPayoutDate(e.target.value)}
                     className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
@@ -1461,7 +1732,11 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                     value={payoutMonth}
                     onChange={(e) => {
                       setPayoutMonth(e.target.value);
-                      recalcSettlementOnStaffOrMonthChange(payoutStaffId, e.target.value, payoutType);
+                      recalcSettlementOnStaffOrMonthChange(
+                        payoutStaffId,
+                        e.target.value,
+                        payoutType
+                      );
                     }}
                     className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
                   >
@@ -1550,7 +1825,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Overtime Hours
+                        Additional Overtime Hours
                       </label>
                       <input
                         type="number"
@@ -1578,7 +1853,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Overtime Bonus ({currency})
+                        Additional Overtime Bonus ({currency})
                       </label>
                       <input
                         type="number"
@@ -1595,7 +1870,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Salary Advance Taken ({formatMonthLabel(payoutMonth)})
+                        Salary Advance Already Paid ({formatMonthLabel(payoutMonth)})
                       </label>
                       <input
                         type="number"
@@ -1609,7 +1884,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
                     <div>
                       <label className="block text-xs font-medium text-stone-600 mb-1">
-                        Amount Paying Now ({currency})
+                        Remaining Net Cash/Bank Paying Now ({currency})
                       </label>
                       <input
                         type="number"
@@ -1625,7 +1900,9 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
                   {/* Transparent Net Payable Breakdown */}
                   <div className="bg-stone-50 border border-stone-200 rounded-md p-3.5 text-xs space-y-1.5">
-                    <div className="font-semibold text-stone-800">Net Payable Calculation</div>
+                    <div className="font-semibold text-stone-800">
+                      Net Payable Calculation (Zero Double-Counting)
+                    </div>
                     <div className="font-mono tabular-nums text-stone-700 flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span>Base {formatCurrency(modalBaseSalary, currency)}</span>
                       <span className="text-emerald-700">
@@ -1637,20 +1914,75 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                       <span className="text-amber-700">
                         − Advance {formatCurrency(advTakenNum, currency)}
                       </span>
+                      {priorModalContext.priorOtPaid > 0 && (
+                        <span className="text-stone-600">
+                          − OT Paid Separately {formatCurrency(priorModalContext.priorOtPaid, currency)}
+                        </span>
+                      )}
                       {priorModalContext.priorSalaryPaid > 0 && (
                         <span className="text-stone-600">
-                          − Prior Paid {formatCurrency(priorModalContext.priorSalaryPaid, currency)}
+                          − Prior Salary Paid {formatCurrency(priorModalContext.priorSalaryPaid, currency)}
                         </span>
                       )}
                       <span>=</span>
                       <span className="font-semibold text-stone-900">
-                        Net Payable {formatCurrency(computedNetPayableBalance, currency)}
+                        Net Payable Now {formatCurrency(computedNetPayableBalance, currency)}
                       </span>
                     </div>
                   </div>
                 </>
+              ) : payoutType === 'Overtime Bonus' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-stone-100">
+                  <div>
+                    <label className="block text-xs font-medium text-stone-600 mb-1">
+                      Overtime Hours
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      value={overtimeHours}
+                      onChange={(e) => handleOvertimeHoursChange(e.target.value)}
+                      placeholder="4"
+                      className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-stone-600 mb-1">
+                      OT Hourly Rate ({currency}/hr)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={overtimeHourlyRate}
+                      onChange={(e) => handleOvertimeRateChange(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-stone-600 mb-1">
+                      Overtime Bonus Amount ({currency})
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min="1"
+                      step="any"
+                      value={amountPayingNow}
+                      onChange={(e) => {
+                        setAmountPayingNow(e.target.value);
+                        setOvertimeBonus(e.target.value);
+                      }}
+                      placeholder="1500"
+                      className="w-full px-3 py-2 text-sm font-mono font-semibold border border-stone-900 rounded-md"
+                    />
+                  </div>
+                </div>
               ) : (
-                <div>
+                <div className="pt-2 border-t border-stone-100">
                   <label className="block text-xs font-medium text-stone-600 mb-1">
                     Advance Amount ({currency})
                   </label>
@@ -1664,6 +1996,9 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                     placeholder="5000"
                     className="w-full px-3 py-2 text-sm font-mono font-semibold border border-stone-900 rounded-md"
                   />
+                  <p className="mt-1.5 text-xs text-stone-500">
+                    Deducts immediately from Cash/Bank and logs to Staff Salary / Payroll Expenses. Automatically subtracted when settling monthly salary.
+                  </p>
                 </div>
               )}
 
@@ -1687,7 +2022,7 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
                 <div>
                   <label className="block text-xs font-medium text-stone-600 mb-1">
-                    Payment Method
+                    Payment Method (Cash vs Bank)
                   </label>
                   <select
                     value={payoutMethod}
@@ -1696,10 +2031,15 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                   >
                     {PAYMENT_METHODS.map((pm) => (
                       <option key={pm} value={pm}>
-                        {pm}
+                        {pm === 'Cash' ? 'Cash (Cash in Hand)' : `${pm} (Bank)`}
                       </option>
                     ))}
                   </select>
+                  <div className="mt-1 text-[11px] text-stone-500 font-mono tabular-nums">
+                    {classifyPaymentAccount(payoutMethod) === 'Cash'
+                      ? `Cash in Hand: ${formatCurrency(cashBankSummary.cashInHand, currency)}`
+                      : `Bank Balance: ${formatCurrency(cashBankSummary.bankBalance, currency)}`}
+                  </div>
                 </div>
 
                 <div>
@@ -1718,12 +2058,15 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
 
               <div className="pt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <span className="text-xs text-stone-500">
-                  Syncs automatically to Expenses → Salaries without double-counting.
+                  Syncs net cash-out to Cash/Bank &amp; Expenses → Staff Salary / Payroll without double-counting.
                 </span>
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setPayoutModalOpen(false)}
+                    onClick={() => {
+                      setPayoutModalOpen(false);
+                      setEditingSalaryRecord(null);
+                    }}
                     className="px-4 py-2 text-sm font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50"
                   >
                     Cancel
@@ -1735,8 +2078,12 @@ export function SalaryManagementView({ data, onRefresh }: SalaryManagementViewPr
                   >
                     {submitting
                       ? 'Saving...'
+                      : editingSalaryRecord
+                      ? 'Update Payroll Record'
                       : payoutType === 'Advance'
                       ? 'Save Salary Advance'
+                      : payoutType === 'Overtime Bonus'
+                      ? 'Save Overtime Bonus'
                       : 'Confirm Salary Payout'}
                   </button>
                 </div>

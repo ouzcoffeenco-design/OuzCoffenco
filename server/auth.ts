@@ -1,14 +1,29 @@
 import crypto from 'node:crypto';
 import type express from 'express';
+import type { UserRole } from '../src/types.ts';
 
 export const SESSION_COOKIE_NAME = 'ouz_admin_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 const ephemeralSecret = crypto.randomBytes(32);
 
-interface SessionPayload {
+export interface SessionPayload {
+  role: UserRole;
   u: string;
+  name: string;
   exp: number;
+}
+
+export interface ActorContext {
+  role: UserRole;
+  actorId: string;
+  actorName: string;
+  label: string;
+}
+
+export interface AuthenticatedRequest extends express.Request {
+  authSession?: SessionPayload;
+  actor?: ActorContext;
 }
 
 const failedAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -47,6 +62,27 @@ function sha256Buffer(value: string): Buffer {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
 }
 
+export function hashPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPinHash(pin: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 32);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
 export function verifyAdminCredentials(submittedUser: string, submittedPass: string): boolean {
   const creds = getAdminCredentials();
   if (!creds.configured) return false;
@@ -64,9 +100,33 @@ export function verifyAdminCredentials(submittedUser: string, submittedPass: str
   return userOk && passOk;
 }
 
-export function createSessionToken(username: string): string {
+export function buildActorContext(session: SessionPayload): ActorContext {
+  if (session.role === 'staff') {
+    const cleanName = session.name || session.u;
+    return {
+      role: 'staff',
+      actorId: session.u,
+      actorName: cleanName,
+      label: `Staff · ${session.u} (${cleanName})`,
+    };
+  }
+  return {
+    role: 'admin',
+    actorId: session.u,
+    actorName: session.name || 'Admin',
+    label: `Admin (${session.u})`,
+  };
+}
+
+export function createSessionToken(params: {
+  role: UserRole;
+  u: string;
+  name: string;
+}): string {
   const payload: SessionPayload = {
-    u: username,
+    role: params.role,
+    u: params.u,
+    name: params.name,
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -76,8 +136,6 @@ export function createSessionToken(username: string): string {
 
 export function verifySessionToken(token: string | undefined): SessionPayload | null {
   if (!token) return null;
-  const creds = getAdminCredentials();
-  if (!creds.configured) return null;
 
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;
@@ -98,19 +156,38 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
   }
 
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<SessionPayload>;
     if (!parsed || typeof parsed.u !== 'string' || typeof parsed.exp !== 'number') {
       return null;
     }
     if (parsed.exp < Math.floor(Date.now() / 1000)) {
       return null;
     }
-    const sameAdmin = crypto.timingSafeEqual(
-      sha256Buffer(parsed.u),
-      sha256Buffer(creds.username)
-    );
-    if (!sameAdmin) return null;
-    return parsed;
+
+    const role: UserRole = parsed.role === 'staff' ? 'staff' : 'admin';
+    if (role === 'admin') {
+      const creds = getAdminCredentials();
+      if (!creds.configured) return null;
+      const sameAdmin = crypto.timingSafeEqual(
+        sha256Buffer(parsed.u),
+        sha256Buffer(creds.username)
+      );
+      if (!sameAdmin) return null;
+      return {
+        role: 'admin',
+        u: creds.username,
+        name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'Admin',
+        exp: parsed.exp,
+      };
+    }
+
+    if (!parsed.u.trim()) return null;
+    return {
+      role: 'staff',
+      u: parsed.u.trim(),
+      name: typeof parsed.name === 'string' && parsed.name ? parsed.name : parsed.u.trim(),
+      exp: parsed.exp,
+    };
   } catch {
     return null;
   }
@@ -220,8 +297,8 @@ function verifyCsrfHeaderOrOrigin(req: express.Request): boolean {
   return false;
 }
 
-export function requireAdminAuth(
-  req: express.Request,
+export function requireAuth(
+  req: AuthenticatedRequest,
   res: express.Response,
   next: express.NextFunction
 ): void {
@@ -237,5 +314,23 @@ export function requireAdminAuth(
     return;
   }
 
+  req.authSession = session;
+  req.actor = buildActorContext(session);
   next();
 }
+
+export function requireAdminOnly(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  requireAuth(req, res, () => {
+    if (req.authSession?.role !== 'admin') {
+      res.status(403).json({ error: 'Admin access required for this action.' });
+      return;
+    }
+    next();
+  });
+}
+
+export const requireAdminAuth = requireAdminOnly;

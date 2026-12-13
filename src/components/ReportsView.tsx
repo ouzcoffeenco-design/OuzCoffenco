@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Download, FileSpreadsheet, Printer } from 'lucide-react';
+import { Download, FileSpreadsheet, Printer, ShieldCheck } from 'lucide-react';
 import type { WorkspaceData } from '../types.ts';
+import { CompanyLogo } from './CompanyLogo.tsx';
 import {
   buildLaterPaymentsMap,
   computePeriodTotals,
+  computeUnifiedProfit,
 } from '../utils/accounting.ts';
 import {
   downloadCsv,
@@ -17,9 +19,10 @@ import {
 
 interface ReportsViewProps {
   data: WorkspaceData;
+  onOpenStaffAudit?: () => void;
 }
 
-export function ReportsView({ data }: ReportsViewProps) {
+export function ReportsView({ data, onOpenStaffAudit }: ReportsViewProps) {
   const { settings, transactions, inventory, enrollments, creditPayments } = data;
   const currency = settings.currency || 'NPR';
 
@@ -72,6 +75,19 @@ export function ReportsView({ data }: ReportsViewProps) {
     [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date, activeMonth]
   );
 
+  const monthUnified = useMemo(
+    () =>
+      computeUnifiedProfit(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date,
+        activeMonth
+      ),
+    [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date, activeMonth]
+  );
+
   const monthByLine = useMemo(() => {
     const lines = [
       'Barista Institute',
@@ -111,6 +127,7 @@ export function ReportsView({ data }: ReportsViewProps) {
   const monthExpensesByCategory = useMemo(() => {
     const map = new Map<string, number>();
     map.set('Red Cherry Expenses', 0);
+    map.set('Staff Salary / Payroll', 0);
     for (const t of monthTransactions) {
       if (t.type !== 'Expense') continue;
       const key = t.category || 'Misc';
@@ -144,8 +161,18 @@ export function ReportsView({ data }: ReportsViewProps) {
       ),
     [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date]
   );
-  const fyMargin =
-    fyTotals.received > 0 ? Math.round((fyTotals.netCollected / fyTotals.received) * 1000) / 10 : 0;
+  const fyUnified = useMemo(
+    () =>
+      computeUnifiedProfit(
+        transactions,
+        creditPayments,
+        laterPaymentsByTx,
+        settings.fy_start_date,
+        settings.fy_end_date
+      ),
+    [transactions, creditPayments, laterPaymentsByTx, settings.fy_start_date, settings.fy_end_date]
+  );
+  const fyMargin = fyUnified.marginPercent;
 
   const annualByMonth = useMemo(() => {
     return fyMonths.map((ym) => {
@@ -206,6 +233,7 @@ export function ReportsView({ data }: ReportsViewProps) {
   const fyExpensesByCategory = useMemo(() => {
     const map = new Map<string, number>();
     map.set('Red Cherry Expenses', 0);
+    map.set('Staff Salary / Payroll', 0);
     for (const t of fyTransactions) {
       if (t.type !== 'Expense') continue;
       const key = t.category || 'Misc';
@@ -362,16 +390,30 @@ export function ReportsView({ data }: ReportsViewProps) {
             <Download className="w-3.5 h-3.5" />
             <span>Export CSV</span>
           </button>
+
+          {onOpenStaffAudit && (
+            <button
+              type="button"
+              onClick={onOpenStaffAudit}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#211410] bg-[#FAF8F5] border border-[#E8DFD5] rounded-md hover:bg-[#F3ECE4] whitespace-nowrap shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#D95D39]" />
+              <span>Staff &amp; Audit Log</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Print Header */}
-      <div className="hidden print:block pb-4 border-b border-stone-300">
-        <div className="text-lg font-bold text-stone-900">{settings.business_name}</div>
-        <div className="text-sm text-stone-700">
-          {reportTab === 'monthly'
-            ? `Monthly Financial Report — ${formatMonthLabel(activeMonth)}`
-            : `Annual Financial Report — ${settings.fy_label} (${formatDateShort(settings.fy_start_date)} to ${formatDateShort(settings.fy_end_date)})`}
+      <div className="hidden print:flex items-center gap-3 pb-4 border-b border-stone-300">
+        <CompanyLogo size="md" alt={`${settings.business_name} Logo`} />
+        <div>
+          <div className="text-lg font-bold text-stone-900">{settings.business_name}</div>
+          <div className="text-sm text-stone-700">
+            {reportTab === 'monthly'
+              ? `Monthly Financial Report — ${formatMonthLabel(activeMonth)}`
+              : `Annual Financial Report — ${settings.fy_label} (${formatDateShort(settings.fy_start_date)} to ${formatDateShort(settings.fy_end_date)})`}
+          </div>
         </div>
       </div>
 
@@ -401,39 +443,64 @@ export function ReportsView({ data }: ReportsViewProps) {
             </div>
           </div>
 
-          {/* Monthly KPIs */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
-            <div className="p-5">
-              <div className="text-xs text-stone-500">Amount Received / Collected</div>
-              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
-                {formatCurrency(monthTotals.received, currency)}
-              </div>
-              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
+          {/* Monthly Unified Profit Summary */}
+          <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-3 border-b border-stone-200 bg-stone-50/70 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-stone-900">
+                Unified Monthly Profit — {formatMonthLabel(activeMonth)}
+              </span>
+              <span className="text-xs text-stone-500 font-mono tabular-nums">
                 Total Billed: {formatCurrency(monthTotals.billed, currency)}
                 {monthTotals.remainingDue > 0
-                  ? ` · Due: ${formatCurrency(monthTotals.remainingDue, currency)}`
+                  ? ` · Excluded Due: ${formatCurrency(monthTotals.remainingDue, currency)}`
                   : ''}
-              </div>
+              </span>
             </div>
-            <div className="p-5">
-              <div className="text-xs text-stone-500">Total Expenses</div>
-              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-700">
-                {formatCurrency(monthTotals.expenses, currency)}
+            <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
+              <div className="p-5">
+                <div className="text-xs text-stone-500">Total Income (Collected)</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
+                  {formatCurrency(monthUnified.totalCollectedIncome, currency)}
+                </div>
+                <div className="mt-1.5 space-y-0.5 text-xs text-stone-500 font-mono tabular-nums">
+                  <div>
+                    Sales &amp; Credit: {formatCurrency(monthUnified.collectedSalesIncome, currency)}
+                  </div>
+                  <div>
+                    Course Fees: {formatCurrency(monthUnified.collectedCourseIncome, currency)}
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="p-5">
-              <div className="text-xs text-stone-500">Net Collected</div>
-              <div
-                className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-                  monthTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
-                }`}
-              >
-                {monthTotals.netCollected >= 0 ? '+' : ''}
-                {formatCurrency(monthTotals.netCollected, currency)}
+              <div className="p-5">
+                <div className="text-xs text-stone-500">Total Expenses</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-700">
+                  {formatCurrency(monthUnified.totalExpenses, currency)}
+                </div>
+                <div className="mt-1.5 space-y-0.5 text-xs text-stone-500 font-mono tabular-nums">
+                  <div>
+                    Purchases: {formatCurrency(monthUnified.purchasesExpenses, currency)} · Payroll:{' '}
+                    {formatCurrency(monthUnified.staffPayrollExpenses, currency)}
+                  </div>
+                  <div>
+                    Red Cherry: {formatCurrency(monthUnified.redCherryExpenses, currency)} · Other:{' '}
+                    {formatCurrency(monthUnified.otherExpenses, currency)}
+                  </div>
+                </div>
               </div>
-              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
-                Billed Net: {monthTotals.netBilled >= 0 ? '+' : ''}
-                {formatCurrency(monthTotals.netBilled, currency)}
+              <div className="p-5">
+                <div className="text-xs text-stone-500">Net Profit / (Loss)</div>
+                <div
+                  className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
+                    monthUnified.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {monthUnified.netProfit >= 0 ? '+' : ''}
+                  {formatCurrency(monthUnified.netProfit, currency)}
+                </div>
+                <div className="mt-1.5 space-y-0.5 text-xs text-stone-500 font-mono tabular-nums">
+                  <div>Total Income (Collected) − Total Expenses</div>
+                  <div>Margin: {monthUnified.marginPercent}%</div>
+                </div>
               </div>
             </div>
           </div>
@@ -589,42 +656,48 @@ export function ReportsView({ data }: ReportsViewProps) {
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Annual Summary */}
+          {/* Annual Unified Profit Summary */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white border border-stone-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-stone-200">
             <div className="p-5">
-              <div className="text-xs text-stone-500">{settings.fy_label} Received</div>
+              <div className="text-xs text-stone-500">
+                Total Income (Collected · {settings.fy_label})
+              </div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-emerald-700">
-                {formatCurrency(fyTotals.received, currency)}
+                {formatCurrency(fyUnified.totalCollectedIncome, currency)}
               </div>
               <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
-                Total Billed: {formatCurrency(fyTotals.billed, currency)}
+                Sales: {formatCurrency(fyUnified.collectedSalesIncome, currency)} · Courses:{' '}
+                {formatCurrency(fyUnified.collectedCourseIncome, currency)}
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">{settings.fy_label} Expenses</div>
+              <div className="text-xs text-stone-500">Total Expenses ({settings.fy_label})</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-700">
-                {formatCurrency(fyTotals.expenses, currency)}
+                {formatCurrency(fyUnified.totalExpenses, currency)}
               </div>
-              <div className="mt-1 text-xs text-stone-500">
-                {fyTransactions.filter((t) => t.type === 'Expense').length} expense entries
+              <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
+                Purchases: {formatCurrency(fyUnified.purchasesExpenses, currency)} · Payroll:{' '}
+                {formatCurrency(fyUnified.staffPayrollExpenses, currency)} · Cherry:{' '}
+                {formatCurrency(fyUnified.redCherryExpenses, currency)} · Other:{' '}
+                {formatCurrency(fyUnified.otherExpenses, currency)}
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">Net Collected</div>
+              <div className="text-xs text-stone-500">Net Profit / (Loss)</div>
               <div
                 className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-                  fyTotals.netCollected >= 0 ? 'text-stone-900' : 'text-red-700'
+                  fyUnified.netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'
                 }`}
               >
-                {fyTotals.netCollected >= 0 ? '+' : ''}
-                {formatCurrency(fyTotals.netCollected, currency)}
+                {fyUnified.netProfit >= 0 ? '+' : ''}
+                {formatCurrency(fyUnified.netProfit, currency)}
               </div>
               <div className="mt-1 text-xs text-stone-500 font-mono tabular-nums">
-                Margin: {fyMargin}% · Billed net: {formatCurrency(fyTotals.netBilled, currency)}
+                Income − Expenses · Margin: {fyMargin}%
               </div>
             </div>
             <div className="p-5">
-              <div className="text-xs text-stone-500">Closing Stock &amp; Receivables</div>
+              <div className="text-xs text-stone-500">Closing Stock &amp; Unpaid Dues</div>
               <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-stone-900">
                 {formatCurrency(closingStockCost, currency)}
               </div>

@@ -25,6 +25,8 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
   const [fyEndDate, setFyEndDate] = useState(settings.fy_end_date);
   const [currency, setCurrency] = useState(settings.currency);
   const [businessName, setBusinessName] = useState(settings.business_name);
+  const [openingCash, setOpeningCash] = useState(String(settings.opening_cash_balance ?? 0));
+  const [openingBank, setOpeningBank] = useState(String(settings.opening_bank_balance ?? 0));
 
   const [saving, setSaving] = useState(false);
   const [initializing, setInitializing] = useState(false);
@@ -39,6 +41,8 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
     setFyEndDate(settings.fy_end_date);
     setCurrency(settings.currency);
     setBusinessName(settings.business_name);
+    setOpeningCash(String(settings.opening_cash_balance ?? 0));
+    setOpeningBank(String(settings.opening_bank_balance ?? 0));
   }, [settings]);
 
   function applyPreset(preset: FyPreset) {
@@ -52,6 +56,8 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
     setFeedback(null);
     setSaving(true);
     try {
+      const parsedOpenCash = Number(openingCash || 0);
+      const parsedOpenBank = Number(openingBank || 0);
       await saveSettings({
         fy_label: fyLabel.trim(),
         fy_start_date: fyStartDate,
@@ -59,6 +65,8 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
         currency: currency.trim() || 'NPR',
         business_name: businessName.trim() || 'OuzCoffee&Co.',
         working_days: settings.working_days ?? 26,
+        opening_cash_balance: Number.isFinite(parsedOpenCash) ? parsedOpenCash : 0,
+        opening_bank_balance: Number.isFinite(parsedOpenBank) ? parsedOpenBank : 0,
       });
       await onRefresh();
       setFeedback({
@@ -310,6 +318,32 @@ export function FinancialYearSetupView({ data, onRefresh }: FinancialYearSetupVi
                 value={businessName}
                 onChange={(e) => setBusinessName(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-600 mb-1">
+                Opening Cash ({currency || 'NPR'})
+              </label>
+              <input
+                type="number"
+                step="any"
+                value={openingCash}
+                onChange={(e) => setOpeningCash(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-stone-300 rounded-md"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-600 mb-1">
+                Opening Bank ({currency || 'NPR'})
+              </label>
+              <input
+                type="number"
+                step="any"
+                value={openingBank}
+                onChange={(e) => setOpeningBank(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-stone-300 rounded-md"
               />
             </div>
           </div>

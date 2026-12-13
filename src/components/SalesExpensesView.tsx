@@ -3,15 +3,25 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Download,
+  Edit3,
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   createTransactionApi,
   deleteTransactionApi,
+  updateTransactionApi,
 } from '../api.ts';
-import type { BusinessLine, CreditStatus, PaymentMethod, WorkspaceData } from '../types.ts';
+import type {
+  BusinessLine,
+  CreditStatus,
+  PaymentMethod,
+  Transaction,
+  UserRole,
+  WorkspaceData,
+} from '../types.ts';
 import {
   downloadCsv,
   formatCurrency,
@@ -24,6 +34,7 @@ import type { SalesQuickMode } from './DashboardView.tsx';
 
 interface SalesExpensesViewProps {
   data: WorkspaceData;
+  userRole?: UserRole;
   initialMode?: SalesQuickMode;
   onRefresh: () => Promise<void>;
 }
@@ -31,9 +42,9 @@ interface SalesExpensesViewProps {
 const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'QR / eSewa / Khalti', 'Bank Transfer', 'Card'];
 const GENERAL_EXPENSE_CATEGORIES = [
   'Red Cherry Expenses',
+  'Staff Salary / Payroll',
   'Rent',
   'Utilities',
-  'Salaries',
   'Inventory / Stock Purchases',
   'Misc',
 ];
@@ -49,16 +60,20 @@ const INSTITUTE_EXPENSE_CATEGORIES = [
 
 export function SalesExpensesView({
   data,
+  userRole = 'admin',
   initialMode = 'sale',
   onRefresh,
 }: SalesExpensesViewProps) {
   const { settings, inventory, transactions, status } = data;
   const currency = settings.currency || 'NPR';
 
-  const [entryMode, setEntryMode] = useState<SalesQuickMode>(initialMode);
+  const [entryMode, setEntryMode] = useState<SalesQuickMode>(
+    userRole === 'staff' ? 'sale' : initialMode
+  );
   useEffect(() => {
-    setEntryMode(initialMode);
-  }, [initialMode]);
+    setEntryMode(userRole === 'staff' ? 'sale' : initialMode);
+  }, [initialMode, userRole]);
+  const activeEntryMode: SalesQuickMode = userRole === 'staff' ? 'sale' : entryMode;
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
@@ -98,6 +113,17 @@ export function SalesExpensesView({
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [monthFilter, setMonthFilter] = useState<string>('All');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Edit Transaction Modal State (Admin)
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [editDate, setEditDate] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editMethod, setEditMethod] = useState<PaymentMethod>('Cash');
+  const [editPartyName, setEditPartyName] = useState('');
+  const [editPaidAmount, setEditPaidAmount] = useState('');
+  const [editNotes, setEditNotes] = useState('');
 
   const availableCategories = Array.from(
     new Set([
@@ -322,6 +348,81 @@ export function SalesExpensesView({
     }
   }
 
+  function openEditTxModal(tx: Transaction) {
+    setEditingTx(tx);
+    setEditDate(tx.date);
+    setEditCategory(tx.category);
+    setEditDescription(tx.description);
+    setEditAmount(String(tx.amount));
+    setEditMethod(
+      PAYMENT_METHODS.includes(tx.payment_method as PaymentMethod)
+        ? (tx.payment_method as PaymentMethod)
+        : 'Cash'
+    );
+    setEditPartyName(tx.party_name || '');
+    setEditPaidAmount(String(tx.paid_amount ?? tx.amount));
+    setEditNotes(tx.notes || '');
+  }
+
+  async function handleSaveEditTx(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingTx) return;
+    setFeedback(null);
+    const total = Number(editAmount) || 0;
+    if (total <= 0) {
+      setFeedback({ type: 'error', text: 'Amount must be greater than zero.' });
+      return;
+    }
+    const isCreditLine =
+      editingTx.type === 'Income' &&
+      (editingTx.business_line === 'Coffee Beans' || editingTx.business_line === 'Gadgets & Machines');
+    const paid = isCreditLine
+      ? Math.min(total, Math.max(0, Number(editPaidAmount) || 0))
+      : total;
+    const due = isCreditLine ? Math.max(0, Number((total - paid).toFixed(2))) : 0;
+    const creditStatus: CreditStatus =
+      due === 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Due';
+
+    setSubmitting(true);
+    try {
+      await updateTransactionApi(editingTx.id, {
+        date: editDate,
+        type: editingTx.type,
+        business_line: editingTx.business_line,
+        category: editCategory.trim() || editingTx.category,
+        description: editDescription.trim() || editingTx.description,
+        item_id: editingTx.item_id || undefined,
+        quantity: editingTx.quantity || 1,
+        unit_price: editingTx.quantity > 0 ? Number((total / editingTx.quantity).toFixed(2)) : total,
+        amount: total,
+        student_name: editingTx.student_name || undefined,
+        course_name: editingTx.course_name || undefined,
+        payment_method: editMethod,
+        notes: editNotes.trim(),
+        ...(isCreditLine
+          ? {
+              party_name: editPartyName.trim(),
+              party_phone: editingTx.party_phone || '',
+              payment_status: creditStatus,
+              paid_amount: paid,
+              due_amount: due,
+              fy_label: settings.fy_label,
+            }
+          : {}),
+      });
+      setEditingTx(null);
+      await onRefresh();
+      setFeedback({ type: 'success', text: 'Transaction updated and saved to Google Sheets.' });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update transaction.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleDeleteTransaction(id: string) {
     setFeedback(null);
     try {
@@ -373,38 +474,42 @@ export function SalesExpensesView({
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-2 border-b border-stone-200">
         <div>
           <h1 className="text-xl font-semibold text-stone-900 tracking-tight">
-            Sales &amp; Expenses
+            {userRole === 'staff' ? 'Sales / Sale Entry' : 'Sales & Expenses'}
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
-            Every entry saves directly to your active Google Sheet. Manage student course fees in the Course Fees tab.
+            {userRole === 'staff'
+              ? 'Record product & coffee sales directly to your active Google Sheet.'
+              : 'Every entry saves directly to your active Google Sheet. Manage student course fees in the Course Fees tab.'}
           </p>
         </div>
 
         {/* Mode Switcher */}
-        <div className="inline-flex items-center p-1 bg-stone-200/70 rounded-lg self-start">
-          <button
-            type="button"
-            onClick={() => setEntryMode('sale')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              entryMode === 'sale'
-                ? 'bg-white text-stone-900 shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            Record Sale
-          </button>
-          <button
-            type="button"
-            onClick={() => setEntryMode('expense')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              entryMode === 'expense'
-                ? 'bg-white text-stone-900 shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            Record Expense
-          </button>
-        </div>
+        {userRole === 'admin' && (
+          <div className="inline-flex items-center p-1 bg-stone-200/70 rounded-lg self-start">
+            <button
+              type="button"
+              onClick={() => setEntryMode('sale')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeEntryMode === 'sale'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Record Sale
+            </button>
+            <button
+              type="button"
+              onClick={() => setEntryMode('expense')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeEntryMode === 'expense'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Record Expense
+            </button>
+          </div>
+        )}
       </div>
 
       {feedback && (
@@ -421,7 +526,7 @@ export function SalesExpensesView({
 
       {/* Entry Form Panel */}
       <div className="bg-white border border-stone-200 rounded-lg p-5">
-        {entryMode === 'sale' && (
+        {activeEntryMode === 'sale' && (
           <form onSubmit={handleSaveSale} className="space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-stone-900">New Sale Entry</h2>
@@ -717,7 +822,7 @@ export function SalesExpensesView({
           </form>
         )}
 
-        {entryMode === 'expense' && (
+        {activeEntryMode === 'expense' && userRole === 'admin' && (
           <form onSubmit={handleSaveExpense} className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="text-sm font-semibold text-stone-900">New Expense Entry</h2>
@@ -969,7 +1074,8 @@ export function SalesExpensesView({
         )}
       </div>
 
-      {/* Transactions Ledger */}
+      {/* Transactions Ledger (Admin Only) */}
+      {userRole === 'admin' && (
       <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
         <div className="p-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -1079,20 +1185,31 @@ export function SalesExpensesView({
                           )}
                           <span>{tx.description}</span>
                         </div>
-                        {(tx.notes || tx.quantity > 1 || tx.party_name || hasDue) && (
-                          <div className="text-xs text-stone-500 pl-5">
-                            {tx.quantity > 1 ? `Qty ${tx.quantity}` : ''}
-                            {tx.quantity > 1 && tx.party_name ? ' · ' : ''}
-                            {tx.party_name ? `Party: ${tx.party_name}` : ''}
-                            {hasDue
-                              ? `${tx.quantity > 1 || tx.party_name ? ' · ' : ''}${
-                                  tx.payment_status === 'Due' ? 'Full Credit' : 'Partial Credit'
-                                }`
-                              : ''}
-                            {(tx.quantity > 1 || tx.party_name || hasDue) && tx.notes
-                              ? ' · '
-                              : ''}
-                            {tx.notes}
+                        {(tx.notes || tx.quantity > 1 || tx.party_name || hasDue || tx.created_by || tx.last_edited_by) && (
+                          <div className="text-xs text-stone-500 pl-5 space-y-0.5">
+                            {(tx.notes || tx.quantity > 1 || tx.party_name || hasDue) && (
+                              <div>
+                                {tx.quantity > 1 ? `Qty ${tx.quantity}` : ''}
+                                {tx.quantity > 1 && tx.party_name ? ' · ' : ''}
+                                {tx.party_name ? `Party: ${tx.party_name}` : ''}
+                                {hasDue
+                                  ? `${tx.quantity > 1 || tx.party_name ? ' · ' : ''}${
+                                      tx.payment_status === 'Due' ? 'Full Credit' : 'Partial Credit'
+                                    }`
+                                  : ''}
+                                {(tx.quantity > 1 || tx.party_name || hasDue) && tx.notes
+                                  ? ' · '
+                                  : ''}
+                                {tx.notes}
+                              </div>
+                            )}
+                            {(tx.created_by || tx.last_edited_by) && (
+                              <div className="text-[11px] text-stone-400">
+                                {tx.created_by ? `By ${tx.created_by}` : ''}
+                                {tx.created_by && tx.last_edited_by ? ' · ' : ''}
+                                {tx.last_edited_by ? `Edited: ${tx.last_edited_by}` : ''}
+                              </div>
+                            )}
                           </div>
                         )}
                       </td>
@@ -1129,6 +1246,8 @@ export function SalesExpensesView({
                         <span className="text-xs text-stone-400">Synced · Purchases</span>
                       ) : tx.notes.startsWith('Ref: CHY-') ? (
                         <span className="text-xs text-stone-400">Synced · Red Cherry</span>
+                      ) : tx.notes.startsWith('Ref: SAL-') ? (
+                        <span className="text-xs text-stone-400">Synced · Payroll</span>
                       ) : confirmDeleteId === tx.id ? (
                         <div className="inline-flex items-center gap-2">
                           <button
@@ -1147,14 +1266,26 @@ export function SalesExpensesView({
                           </button>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(tx.id)}
-                          aria-label="Delete transaction"
-                          className="p-1.5 text-stone-400 hover:text-red-700 rounded transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          {!tx.notes.startsWith('Ref: ENR-') && (
+                            <button
+                              type="button"
+                              onClick={() => openEditTxModal(tx)}
+                              aria-label="Edit transaction"
+                              className="p-1.5 text-stone-400 hover:text-stone-900 rounded transition-colors"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(tx.id)}
+                            aria-label="Delete transaction"
+                            className="p-1.5 text-stone-400 hover:text-red-700 rounded transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1165,6 +1296,153 @@ export function SalesExpensesView({
           </div>
         )}
       </div>
+      )}
+
+      {/* Edit Transaction Modal (Admin Only) */}
+      {userRole === 'admin' && editingTx && (
+        <div className="fixed inset-0 z-50 bg-stone-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-stone-200 rounded-lg w-full max-w-md max-h-[90vh] overflow-y-auto">
+            <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-stone-900">
+                Edit {editingTx.type} Entry
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingTx(null)}
+                className="p-1 text-stone-400 hover:text-stone-700 rounded"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditTx} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Date (AD)</label>
+                  <input
+                    type="date"
+                    required
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">Category</label>
+                  <input
+                    type="text"
+                    required
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">Description</label>
+                <input
+                  type="text"
+                  required
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Total Amount ({currency})
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    required
+                    value={editAmount}
+                    onChange={(e) => setEditAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Payment Method
+                  </label>
+                  <select
+                    value={editMethod}
+                    onChange={(e) => setEditMethod(e.target.value as PaymentMethod)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
+                  >
+                    {PAYMENT_METHODS.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {editingTx.type === 'Income' &&
+                (editingTx.business_line === 'Coffee Beans' ||
+                  editingTx.business_line === 'Gadgets & Machines') && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-600 mb-1">
+                        Party / Customer
+                      </label>
+                      <input
+                        type="text"
+                        value={editPartyName}
+                        onChange={(e) => setEditPartyName(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-600 mb-1">
+                        Amount Received ({currency})
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={editPaidAmount}
+                        onChange={(e) => setEditPaidAmount(e.target.value)}
+                        className="w-full px-3 py-2 text-sm font-mono border border-stone-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                )}
+
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">Notes</label>
+                <input
+                  type="text"
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                />
+              </div>
+
+              <div className="pt-3 flex items-center justify-end gap-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingTx(null)}
+                  className="px-4 py-2 text-sm font-medium text-stone-700 bg-white border border-stone-300 rounded-md hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 text-sm font-medium bg-stone-900 text-white rounded-md hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {submitting ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
