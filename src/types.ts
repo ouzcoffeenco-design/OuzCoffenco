@@ -80,6 +80,8 @@ export interface Enrollment {
   student_name: string;
   phone: string;
   course_name: string;
+  batch_timing: string;
+  batch_serial: number;
   total_fee: number;
   paid_amount: number;
   balance_due: number;

@@ -92,6 +92,8 @@ const TAB_HEADERS: Record<string, string[]> = {
     'status',
     'notes',
     'created_at',
+    'batch_timing',
+    'batch_serial',
   ],
   [TABS.STOCK_MOVEMENTS]: [
     'id',
@@ -558,6 +560,8 @@ function parseEnrollments(rows: unknown[][]): Enrollment[] {
       statusRaw === 'Paid' || statusRaw === 'Partial' || statusRaw === 'Pending'
         ? statusRaw
         : 'Pending';
+    const rawBatchTiming = str(r[11]) || 'Unassigned / General Batch';
+    const rawBatchSerial = Math.floor(num(r[12]));
 
     list.push({
       id,
@@ -565,6 +569,8 @@ function parseEnrollments(rows: unknown[][]): Enrollment[] {
       student_name: str(r[2]),
       phone: str(r[3]),
       course_name: str(r[4]),
+      batch_timing: rawBatchTiming,
+      batch_serial: rawBatchSerial > 0 ? rawBatchSerial : 0,
       total_fee: num(r[5]),
       paid_amount: num(r[6]),
       balance_due: num(r[7]),
@@ -573,6 +579,32 @@ function parseEnrollments(rows: unknown[][]): Enrollment[] {
       created_at: str(r[10]),
     });
   }
+
+  // Assign sequential per-batch serial numbers (#1, #2, #3...) for legacy rows missing batch_serial
+  const chronological = [...list].sort((a, b) => {
+    const d = a.enrollment_date.localeCompare(b.enrollment_date);
+    if (d !== 0) return d;
+    return a.created_at.localeCompare(b.created_at);
+  });
+  const maxSerialByBatch = new Map<string, number>();
+  for (const item of chronological) {
+    const key = item.batch_timing.trim().toLowerCase();
+    if (item.batch_serial > 0) {
+      const prev = maxSerialByBatch.get(key) || 0;
+      if (item.batch_serial > prev) {
+        maxSerialByBatch.set(key, item.batch_serial);
+      }
+    }
+  }
+  for (const item of chronological) {
+    if (item.batch_serial <= 0) {
+      const key = item.batch_timing.trim().toLowerCase();
+      const next = (maxSerialByBatch.get(key) || 0) + 1;
+      item.batch_serial = next;
+      maxSerialByBatch.set(key, next);
+    }
+  }
+
   return list.sort((a, b) => {
     const dateCmp = b.enrollment_date.localeCompare(a.enrollment_date);
     if (dateCmp !== 0) return dateCmp;
@@ -910,7 +942,7 @@ export async function getWorkspaceData(): Promise<WorkspaceData> {
       `${TABS.SETTINGS}!A1:B50`,
       `${TABS.INVENTORY}!A1:L5000`,
       `${TABS.TRANSACTIONS}!A1:V10000`,
-      `${TABS.ENROLLMENTS}!A1:K5000`,
+      `${TABS.ENROLLMENTS}!A1:M5000`,
       `${TABS.STOCK_MOVEMENTS}!A1:J10000`,
       `${TABS.STAFF_LIST}!A1:H2000`,
       `${TABS.SALARY_RECORDS}!A1:T10000`,
@@ -1538,6 +1570,7 @@ export interface EnrollmentInput {
   student_name: string;
   phone?: string;
   course_name: string;
+  batch_timing?: string;
   total_fee: number;
   paid_amount: number;
   payment_method?: string;
@@ -1550,6 +1583,7 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
 
   const studentName = str(input.student_name);
   const courseName = str(input.course_name);
+  const batchTiming = str(input.batch_timing) || '11:00 AM – 1:00 PM';
   const date = str(input.enrollment_date) || new Date().toISOString().slice(0, 10);
   const totalFee = num(input.total_fee);
   const paidAmount = Math.max(0, num(input.paid_amount));
@@ -1564,6 +1598,14 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     throw new Error('Initial paid amount cannot exceed total course fee.');
   }
 
+  const existingRows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:M5000`);
+  const existingEnrollments = parseEnrollments(existingRows);
+  const batchKey = batchTiming.trim().toLowerCase();
+  const maxSerialInBatch = existingEnrollments
+    .filter((e) => e.batch_timing.trim().toLowerCase() === batchKey)
+    .reduce((max, e) => Math.max(max, e.batch_serial || 0), 0);
+  const batchSerial = maxSerialInBatch + 1;
+
   const balanceDue = totalFee - paidAmount;
   const status: EnrollmentStatus =
     balanceDue === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Pending';
@@ -1575,6 +1617,8 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     student_name: studentName,
     phone: str(input.phone),
     course_name: courseName,
+    batch_timing: batchTiming,
+    batch_serial: batchSerial,
     total_fee: totalFee,
     paid_amount: paidAmount,
     balance_due: balanceDue,
@@ -1595,6 +1639,8 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
     enrollment.status,
     enrollment.notes,
     enrollment.created_at,
+    enrollment.batch_timing,
+    enrollment.batch_serial,
   ]);
 
   if (paidAmount > 0) {
@@ -1613,7 +1659,7 @@ export async function createEnrollment(input: EnrollmentInput): Promise<Enrollme
       studentName,
       courseName,
       str(input.payment_method) || 'Cash',
-      `Enrollment ${enrollment.id}`,
+      `Enrollment ${enrollment.id} · ${batchTiming} (#${batchSerial})`,
       now,
     ]);
   }
@@ -1628,11 +1674,14 @@ export async function recordEnrollmentPayment(
   const cfg = getEnvConfig();
   await ensureSheetStructure(false);
 
-  const rows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:K5000`);
+  const rows = await getTabRows(cfg, `${TABS.ENROLLMENTS}!A1:M5000`);
   const rowIndex = rows.findIndex((r, idx) => idx > 0 && str(r[0]) === id);
   if (rowIndex === -1) throw new Error('Student enrollment not found.');
 
-  const existing = parseEnrollments([TAB_HEADERS[TABS.ENROLLMENTS], rows[rowIndex]])[0];
+  const allEnrollments = parseEnrollments(rows);
+  const existing = allEnrollments.find((e) => e.id === id);
+  if (!existing) throw new Error('Student enrollment not found.');
+
   const amount = num(input.amount);
   const date = str(input.date) || new Date().toISOString().slice(0, 10);
 
@@ -1656,7 +1705,7 @@ export async function recordEnrollmentPayment(
   };
 
   const sheetRowNum = rowIndex + 1;
-  await updateRow(cfg, `${TABS.ENROLLMENTS}!A${sheetRowNum}:K${sheetRowNum}`, [
+  await updateRow(cfg, `${TABS.ENROLLMENTS}!A${sheetRowNum}:M${sheetRowNum}`, [
     updated.id,
     updated.enrollment_date,
     updated.student_name,
@@ -1668,6 +1717,8 @@ export async function recordEnrollmentPayment(
     updated.status,
     updated.notes,
     updated.created_at,
+    updated.batch_timing,
+    updated.batch_serial,
   ]);
 
   await appendRow(cfg, TABS.TRANSACTIONS, [
@@ -1685,7 +1736,7 @@ export async function recordEnrollmentPayment(
     updated.student_name,
     updated.course_name,
     str(input.payment_method) || 'Cash',
-    str(input.notes) || `Fee installment for ${updated.id}`,
+    str(input.notes) || `Fee installment for ${updated.id} (${updated.batch_timing} #${updated.batch_serial})`,
     now,
   ]);
 

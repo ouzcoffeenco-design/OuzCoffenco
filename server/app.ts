@@ -50,17 +50,45 @@ function sendError(res: express.Response, err: unknown, status = 400) {
 
 export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
 
-  // If a serverless platform (e.g. Vercel) already parsed req.body, skip re-reading stream.
+  // Prevent Vercel CDN or browser caches from storing authenticated API payloads
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // If a serverless platform (e.g. Vercel) already read req.body, normalize string/Buffer or skip stream re-read.
   app.use((req, _res, next) => {
     const anyReq = req as unknown as { body?: unknown; _body?: boolean };
     if (anyReq.body !== undefined) {
-      anyReq._body = true;
+      if (typeof anyReq.body === 'string') {
+        try {
+          anyReq.body = anyReq.body ? JSON.parse(anyReq.body) : {};
+          anyReq._body = true;
+        } catch {
+          // Let express.json handle malformed JSON errors consistently
+        }
+      } else if (Buffer.isBuffer(anyReq.body)) {
+        try {
+          const text = anyReq.body.toString('utf8');
+          anyReq.body = text ? JSON.parse(text) : {};
+          anyReq._body = true;
+        } catch {
+          // Let express.json handle malformed JSON errors consistently
+        }
+      } else if (typeof anyReq.body === 'object' && anyReq.body !== null) {
+        anyReq._body = true;
+      }
     }
     next();
   });
 
   app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   // Public auth endpoints
   app.get('/api/auth/session', (req, res) => {
@@ -358,6 +386,29 @@ export function createApiApp(): express.Express {
       sendError(res, err, 400);
     }
   });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      sendError(res, err, status);
+    }
+  );
 
   return app;
 }

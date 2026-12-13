@@ -32,6 +32,15 @@ interface CourseFeesViewProps {
 
 type CourseFormMode = 'new' | 'installment' | 'income' | 'expense';
 
+const BATCH_TIMING_PRESETS = [
+  '7:00 AM – 9:00 AM',
+  '9:00 AM – 11:00 AM',
+  '11:00 AM – 1:00 PM',
+  '1:00 PM – 2:00 PM',
+  '2:00 PM – 4:00 PM',
+  '4:00 PM – 6:00 PM',
+] as const;
+
 const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'QR / eSewa / Khalti', 'Bank Transfer', 'Card'];
 
 const COURSE_INCOME_CATEGORIES = [
@@ -52,6 +61,15 @@ const COURSE_EXPENSE_CATEGORIES = [
   'Misc',
 ];
 
+function getBatchGroupOrder(timing: string): number {
+  const idx = BATCH_TIMING_PRESETS.findIndex(
+    (preset) => preset.toLowerCase() === timing.trim().toLowerCase()
+  );
+  if (idx !== -1) return idx;
+  if (timing === 'Unassigned / General Batch') return 9999;
+  return 500;
+}
+
 export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
   const { settings, enrollments, transactions, status } = data;
   const currency = settings.currency || 'NPR';
@@ -67,6 +85,8 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
   const [studentName, setStudentName] = useState('');
   const [studentPhone, setStudentPhone] = useState('');
   const [courseName, setCourseName] = useState('Basic Barista Training');
+  const [batchTimingOption, setBatchTimingOption] = useState<string>('11:00 AM – 1:00 PM');
+  const [customBatchTiming, setCustomBatchTiming] = useState('');
   const [totalFee, setTotalFee] = useState('');
   const [paidAmount, setPaidAmount] = useState('');
   const [enrollMethod, setEnrollMethod] = useState<PaymentMethod>('Cash');
@@ -98,6 +118,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
   // Enrollment list filters
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Open' | 'Paid'>('All');
+  const [batchFilter, setBatchFilter] = useState<string>('All');
 
   // Course Income & Expenses Ledger filters
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'All' | 'Income' | 'Expense'>('All');
@@ -156,18 +177,93 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
     };
   }, [fyEnrollments, enrollments, fyCourseTransactions]);
 
+  const resolvedBatchTiming =
+    batchTimingOption === '__custom__' ? customBatchTiming.trim() : batchTimingOption.trim();
+
+  const nextBatchSerialPreview = useMemo(() => {
+    if (!resolvedBatchTiming) return 1;
+    const targetKey = resolvedBatchTiming.toLowerCase();
+    const maxSerial = enrollments
+      .filter((e) => (e.batch_timing || '').trim().toLowerCase() === targetKey)
+      .reduce((max, e) => Math.max(max, e.batch_serial || 0), 0);
+    return maxSerial + 1;
+  }, [enrollments, resolvedBatchTiming]);
+
+  const availableBatchTimings = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const en of enrollments) {
+      const label = (en.batch_timing || 'Unassigned / General Batch').trim();
+      const key = label.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, label);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const orderDiff = getBatchGroupOrder(a) - getBatchGroupOrder(b);
+      if (orderDiff !== 0) return orderDiff;
+      return a.localeCompare(b);
+    });
+  }, [enrollments]);
+
   const filteredEnrollments = useMemo(() => {
     return enrollments.filter((en) => {
       if (statusFilter === 'Open' && en.balance_due <= 0) return false;
       if (statusFilter === 'Paid' && en.balance_due > 0) return false;
+      if (
+        batchFilter !== 'All' &&
+        (en.batch_timing || 'Unassigned / General Batch').trim().toLowerCase() !==
+          batchFilter.trim().toLowerCase()
+      ) {
+        return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
-        const hay = `${en.student_name} ${en.course_name} ${en.phone} ${en.notes}`.toLowerCase();
+        const hay = `${en.student_name} ${en.course_name} ${en.batch_timing} #${en.batch_serial} ${en.phone} ${en.notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [enrollments, statusFilter, searchQuery]);
+  }, [enrollments, statusFilter, batchFilter, searchQuery]);
+
+  const groupedEnrollments = useMemo(() => {
+    const groups = new Map<string, { timing: string; items: Enrollment[] }>();
+    for (const en of filteredEnrollments) {
+      const label = (en.batch_timing || 'Unassigned / General Batch').trim();
+      const key = label.toLowerCase();
+      const existingGroup = groups.get(key);
+      if (existingGroup) {
+        existingGroup.items.push(en);
+      } else {
+        groups.set(key, { timing: label, items: [en] });
+      }
+    }
+
+    return Array.from(groups.values())
+      .map((group) => {
+        const sortedItems = [...group.items].sort((a, b) => {
+          const serialDiff = (a.batch_serial || 0) - (b.batch_serial || 0);
+          if (serialDiff !== 0) return serialDiff;
+          const dateDiff = a.enrollment_date.localeCompare(b.enrollment_date);
+          if (dateDiff !== 0) return dateDiff;
+          return a.created_at.localeCompare(b.created_at);
+        });
+        const totalFeeSum = sortedItems.reduce((s, e) => s + e.total_fee, 0);
+        const totalPaidSum = sortedItems.reduce((s, e) => s + e.paid_amount, 0);
+        const totalDueSum = sortedItems.reduce((s, e) => s + e.balance_due, 0);
+        return {
+          timing: group.timing,
+          items: sortedItems,
+          totalFeeSum,
+          totalPaidSum,
+          totalDueSum,
+        };
+      })
+      .sort((a, b) => {
+        const orderDiff = getBatchGroupOrder(a.timing) - getBatchGroupOrder(b.timing);
+        if (orderDiff !== 0) return orderDiff;
+        return a.timing.localeCompare(b.timing);
+      });
+  }, [filteredEnrollments]);
 
   const filteredCourseLedger = useMemo(() => {
     return fyCourseTransactions.filter((tx) => {
@@ -193,11 +289,15 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
     setSubmitting(true);
     try {
       if (formMode === 'new') {
-        await createEnrollmentApi({
+        if (!resolvedBatchTiming) {
+          throw new Error('Please choose or enter a Batch Timing for this enrollment.');
+        }
+        const saved = await createEnrollmentApi({
           enrollment_date: enrollDate,
           student_name: studentName.trim(),
           phone: studentPhone.trim(),
           course_name: courseName.trim(),
+          batch_timing: resolvedBatchTiming,
           total_fee: Number(totalFee) || 0,
           paid_amount: Number(paidAmount) || 0,
           payment_method: enrollMethod,
@@ -210,7 +310,7 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
         setEnrollNotes('');
         setFeedback({
           type: 'success',
-          text: 'Student enrollment & course fee saved to Google Sheets and synced to Course Income.',
+          text: `Saved ${saved.student_name} in ${saved.batch_timing} as Serial #${saved.batch_serial} and synced to Google Sheets.`,
         });
       } else if (formMode === 'installment') {
         if (!selectedEnrollmentId) {
@@ -307,9 +407,12 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
   }
 
   function handleExportEnrollmentsCsv() {
+    const groupedRows = groupedEnrollments.flatMap((group) => group.items);
     downloadCsv(
       `ouzcoffee-course-fees-${settings.fy_label.replace(/\s+/g, '_')}.csv`,
       [
+        'Batch Timing',
+        'Batch Serial',
         'Enrollment Date',
         'Student Name',
         'Phone',
@@ -320,7 +423,9 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
         'Status',
         'Notes',
       ],
-      filteredEnrollments.map((en: Enrollment) => [
+      groupedRows.map((en: Enrollment) => [
+        en.batch_timing,
+        `#${en.batch_serial}`,
         en.enrollment_date,
         en.student_name,
         en.phone,
@@ -554,6 +659,50 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
               </div>
               <div>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
+                  Batch Timing ·{' '}
+                  <span className="font-mono text-stone-800">Next #{nextBatchSerialPreview}</span>
+                </label>
+                <select
+                  value={batchTimingOption}
+                  onChange={(e) => setBatchTimingOption(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md bg-white"
+                >
+                  {BATCH_TIMING_PRESETS.map((preset) => (
+                    <option key={preset} value={preset}>
+                      {preset}
+                    </option>
+                  ))}
+                  {availableBatchTimings
+                    .filter(
+                      (t) =>
+                        t !== 'Unassigned / General Batch' &&
+                        !BATCH_TIMING_PRESETS.some((p) => p.toLowerCase() === t.toLowerCase())
+                    )
+                    .map((customExisting) => (
+                      <option key={customExisting} value={customExisting}>
+                        {customExisting}
+                      </option>
+                    ))}
+                  <option value="__custom__">Custom Timing...</option>
+                </select>
+              </div>
+              {batchTimingOption === '__custom__' && (
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 mb-1">
+                    Custom Batch Timing
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. 6:00 AM – 7:30 AM"
+                    value={customBatchTiming}
+                    onChange={(e) => setCustomBatchTiming(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-stone-600 mb-1">
                   Total Course Fee ({currency})
                 </label>
                 <input
@@ -598,13 +747,13 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                   ))}
                 </select>
               </div>
-              <div>
+              <div className={batchTimingOption === '__custom__' ? 'sm:col-span-2 lg:col-span-3' : ''}>
                 <label className="block text-xs font-medium text-stone-600 mb-1">
                   Notes (optional)
                 </label>
                 <input
                   type="text"
-                  placeholder="Batch timing or remarks"
+                  placeholder="Optional remarks"
                   value={enrollNotes}
                   onChange={(e) => setEnrollNotes(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-stone-300 rounded-md"
@@ -632,8 +781,8 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                   <option value="">-- Choose student --</option>
                   {openEnrollments.map((en) => (
                     <option key={en.id} value={en.id}>
-                      {en.student_name} · {en.course_name} (Due:{' '}
-                      {formatCurrency(en.balance_due, currency)})
+                      [{en.batch_timing} · #{en.batch_serial}] {en.student_name} · {en.course_name}{' '}
+                      (Due: {formatCurrency(en.balance_due, currency)})
                     </option>
                   ))}
                 </select>
@@ -908,9 +1057,9 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
         </form>
       </div>
 
-      {/* Student Enrollments Table */}
-      <div className="bg-white border border-stone-200 rounded-lg overflow-hidden">
-        <div className="p-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+      {/* Student Enrollments Grouped Strictly by Batch Timing */}
+      <div className="space-y-4">
+        <div className="bg-white border border-stone-200 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center p-1 bg-stone-100 rounded-md">
               {(
@@ -934,13 +1083,26 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
                 </button>
               ))}
             </div>
+
+            <select
+              value={batchFilter}
+              onChange={(e) => setBatchFilter(e.target.value)}
+              className="px-3 py-1.5 text-xs border border-stone-300 rounded-md bg-white text-stone-800"
+            >
+              <option value="All">All Batch Timings ({availableBatchTimings.length})</option>
+              {availableBatchTimings.map((timing) => (
+                <option key={timing} value={timing}>
+                  {timing}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="relative">
             <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search student, course, phone..."
+              placeholder="Search student, batch, course..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="pl-9 pr-3 py-1.5 text-sm border border-stone-300 rounded-md w-full sm:w-64 focus:outline-none focus:ring-2 focus:ring-stone-900/10"
@@ -948,8 +1110,8 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
           </div>
         </div>
 
-        {filteredEnrollments.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
+        {groupedEnrollments.length === 0 ? (
+          <div className="bg-white border border-stone-200 rounded-lg p-10 text-center space-y-2">
             <BookOpen className="w-6 h-6 text-stone-400 mx-auto" />
             <div className="text-sm font-medium text-stone-800">
               {enrollments.length === 0
@@ -959,87 +1121,118 @@ export function CourseFeesView({ data, onRefresh }: CourseFeesViewProps) {
             <p className="text-xs text-stone-500">
               {enrollments.length === 0
                 ? 'Use New Enrollment above to register a Barista Institute student and record course fees.'
-                : 'Try clearing your search or status filter.'}
+                : 'Try clearing your search, batch timing, or status filter.'}
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-stone-200 bg-stone-50 text-xs font-medium text-stone-500">
-                  <th className="py-2.5 px-5">Date (AD)</th>
-                  <th className="py-2.5 px-4">Student</th>
-                  <th className="py-2.5 px-4">Course</th>
-                  <th className="py-2.5 px-4 text-right">Total Fee</th>
-                  <th className="py-2.5 px-4 text-right">Paid</th>
-                  <th className="py-2.5 px-4 text-right">Balance Due</th>
-                  <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-5 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100 text-sm">
-                {filteredEnrollments.map((en) => (
-                  <tr key={en.id} className="hover:bg-stone-50/70 transition-colors">
-                    <td className="py-3 px-5 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
-                      {formatDateShort(en.enrollment_date)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-stone-900">{en.student_name}</div>
-                      {en.phone && (
-                        <div className="text-xs text-stone-500 font-mono">{en.phone}</div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-stone-700">
-                      <div>{en.course_name}</div>
-                      {en.notes && <div className="text-xs text-stone-500">{en.notes}</div>}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-stone-700 whitespace-nowrap">
-                      {formatCurrency(en.total_fee, currency)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
-                      {formatCurrency(en.paid_amount, currency)}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
-                        en.balance_due > 0 ? 'text-amber-700' : 'text-stone-500'
-                      }`}
-                    >
-                      {en.balance_due > 0 ? formatCurrency(en.balance_due, currency) : '—'}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-xs font-semibold whitespace-nowrap ${
-                        en.status === 'Paid'
-                          ? 'text-emerald-700'
-                          : en.status === 'Partial'
-                          ? 'text-amber-700'
-                          : 'text-stone-500'
-                      }`}
-                    >
-                      {en.status}
-                    </td>
-                    <td className="py-3 px-5 text-right whitespace-nowrap">
-                      {en.balance_due > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setFormMode('installment');
-                            setSelectedEnrollmentId(en.id);
-                            setInstallmentAmount(String(en.balance_due));
-                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                          }}
-                          className="text-xs font-medium text-stone-800 hover:text-stone-950 underline underline-offset-4"
+          groupedEnrollments.map((group) => (
+            <div
+              key={group.timing}
+              className="bg-white border border-stone-200 rounded-lg overflow-hidden"
+            >
+              <div className="px-5 py-3.5 bg-stone-50 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <h3 className="text-sm font-semibold text-stone-900">
+                    Batch: {group.timing}
+                  </h3>
+                  <span className="text-xs font-mono text-stone-600 tabular-nums">
+                    {group.items.length} student{group.items.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div className="text-xs text-stone-600 font-mono tabular-nums flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span>Fee: {formatCurrency(group.totalFeeSum, currency)}</span>
+                  <span className="text-emerald-700">
+                    Paid: {formatCurrency(group.totalPaidSum, currency)}
+                  </span>
+                  <span className={group.totalDueSum > 0 ? 'text-amber-700 font-medium' : ''}>
+                    Due: {formatCurrency(group.totalDueSum, currency)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-200 bg-white text-xs font-medium text-stone-500">
+                      <th className="py-2.5 pl-5 pr-3 w-14">S.N.</th>
+                      <th className="py-2.5 px-4">Date (AD)</th>
+                      <th className="py-2.5 px-4">Student</th>
+                      <th className="py-2.5 px-4">Course</th>
+                      <th className="py-2.5 px-4 text-right">Total Fee</th>
+                      <th className="py-2.5 px-4 text-right">Paid</th>
+                      <th className="py-2.5 px-4 text-right">Balance Due</th>
+                      <th className="py-2.5 px-4">Status</th>
+                      <th className="py-2.5 px-5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 text-sm">
+                    {group.items.map((en) => (
+                      <tr key={en.id} className="hover:bg-stone-50/70 transition-colors">
+                        <td className="py-3 pl-5 pr-3 font-mono text-xs font-semibold text-stone-700 whitespace-nowrap tabular-nums">
+                          #{en.batch_serial}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
+                          {formatDateShort(en.enrollment_date)}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-stone-900">{en.student_name}</div>
+                          {en.phone && (
+                            <div className="text-xs text-stone-500 font-mono">{en.phone}</div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-stone-700">
+                          <div>{en.course_name}</div>
+                          {en.notes && <div className="text-xs text-stone-500">{en.notes}</div>}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-stone-700 whitespace-nowrap">
+                          {formatCurrency(en.total_fee, currency)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
+                          {formatCurrency(en.paid_amount, currency)}
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                            en.balance_due > 0 ? 'text-amber-700' : 'text-stone-500'
+                          }`}
                         >
-                          Collect Fee
-                        </button>
-                      ) : (
-                        <span className="text-xs text-emerald-700">Settled</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                          {en.balance_due > 0 ? formatCurrency(en.balance_due, currency) : '—'}
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-xs font-semibold whitespace-nowrap ${
+                            en.status === 'Paid'
+                              ? 'text-emerald-700'
+                              : en.status === 'Partial'
+                              ? 'text-amber-700'
+                              : 'text-stone-500'
+                          }`}
+                        >
+                          {en.status}
+                        </td>
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          {en.balance_due > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFormMode('installment');
+                                setSelectedEnrollmentId(en.id);
+                                setInstallmentAmount(String(en.balance_due));
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="text-xs font-medium text-stone-800 hover:text-stone-950 underline underline-offset-4"
+                            >
+                              Collect Fee
+                            </button>
+                          ) : (
+                            <span className="text-xs text-emerald-700">Settled</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ))
         )}
       </div>
 

@@ -3,7 +3,7 @@ import { createApiApp } from '../server/app.ts';
 
 const app = createApiApp();
 
-export default function handler(req: IncomingMessage, res: ServerResponse) {
+export default function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.url) {
     const parsed = new URL(req.url, 'http://localhost');
     const rewrittenPath = parsed.searchParams.get('__path');
@@ -17,5 +17,17 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     }
   }
 
-  return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+  return new Promise<void>((resolve) => {
+    const done = () => resolve();
+    res.once('finish', done);
+    res.once('close', done);
+    app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1], () => {
+      if (!res.writableEnded) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'API route not found.' }));
+      }
+      resolve();
+    });
+  });
 }

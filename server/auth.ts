@@ -136,8 +136,8 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 }
 
 function isHttpsRequest(req: express.Request): boolean {
-  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
-  return req.secure || proto.includes('https');
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https';
 }
 
 export function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
@@ -208,7 +208,7 @@ function verifyCsrfHeaderOrOrigin(req: express.Request): boolean {
     return true;
   }
   const origin = req.headers.origin;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
   if (origin && host) {
     try {
       const originHost = new URL(origin).host;

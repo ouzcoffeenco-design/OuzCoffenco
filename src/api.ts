@@ -191,6 +191,7 @@ export interface CreateEnrollmentPayload {
   student_name: string;
   phone?: string;
   course_name: string;
+  batch_timing?: string;
   total_fee: number;
   paid_amount: number;
   payment_method?: string;
